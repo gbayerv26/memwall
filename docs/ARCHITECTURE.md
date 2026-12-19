@@ -15,7 +15,7 @@ Between 2025 and late 2026, empirical agent-security research proved four struct
 3. **Collusive ("Salami") multi-record poisoning:** *MemCollusion* ([arXiv:2608.01637v1](https://arxiv.org/abs/2608.01637v1)) and *MemSurgeon* ([arXiv:2612.13381v1](https://arxiv.org/abs/2612.13381v1)) demonstrate that splitting an attack across multiple individually benign-looking records achieves **75% ASR**, while single-entry repair either leaves **31.6% ASR** or deletes **75% of benign memories**.
 4. **Stale MCP authority & silent state drift:** *The Name Is Not the Tool* ([arXiv:2612.25397v1](https://arxiv.org/abs/2612.25397v1)) found that **28.8%** of real MCP server updates widen tool arguments or mutate descriptions/output schemas under an already-approved tool name. *MemForm* ([arXiv:2610.14431v2](https://arxiv.org/abs/2610.14431v2)) showed that poisoning often manifests as **state mutation** (swapping a trusted endpoint or downgrading a verification policy) with zero prompt-injection keywords.
 
-Memwall `v0.10.0` is engineered specifically around these four findings — while keeping the hot path sub-millisecond and avoiding the **4.3–4.7× runtime latency penalty** of mandatory LLM sanitizers documented in [arXiv:2510.05244v2](https://arxiv.org/abs/2510.05244v2).
+Memwall `v0.10.0` is engineered specifically around these four findings - while keeping the hot path sub-millisecond and avoiding the **4.3–4.7× runtime latency penalty** of mandatory LLM sanitizers documented in [arXiv:2510.05244v2](https://arxiv.org/abs/2510.05244v2).
 
 ---
 
@@ -71,14 +71,14 @@ flowchart TD
 
 ## 3. Core Engineering Pillars
 
-### Pillar A — Out-of-Band Provenance, Recoverable Taint & Tamper-Evident Ledger
+### Pillar A - Out-of-Band Provenance, Recoverable Taint & Tamper-Evident Ledger
 *Modules: `memwall/provenance.py`, `memwall/ledger.py`, `memwall/hook.py`, `memwall/state.py`*
 
 - **4-Tier Trust Lattice:**
   $$\text{TIER\_0\_OPERATOR}\ (3) > \text{TIER\_1\_SESSION\_CLEAN}\ (2) > \text{TIER\_3\_ATTESTED}\ (1) > \text{TIER\_2\_TAINTED}\ (0)$$
 - **Recoverable Session Taint:** In `memwall hook`, `PostToolUse` marks a `session_id` as `TIER_2_TAINTED` with a SHA-256 receipt whenever the agent ingests external data (`WebFetch`, `WebSearch`, external `Bash` network/package commands, external `mcp__*` reads). Fresh sessions recover cleanly instead of permanently bricking workflows.
 - **Structural Authority-Laundering Gate (`MW-T01` / `MW-T02`):**
-  - A `TIER_2_TAINTED` session is **structurally blocked (exit `2`)** from mutating `executable_config` surfaces (`.claude/settings*.json`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, `.cursor/rules/*`) or overwriting `TIER_0_OPERATOR` memory — *regardless of how benign the prose looks*.
+  - A `TIER_2_TAINTED` session is **structurally blocked (exit `2`)** from mutating `executable_config` surfaces (`.claude/settings*.json`, `.mcp.json`, `CLAUDE.md`, `AGENTS.md`, `SKILL.md`, `.cursor/rules/*`) or overwriting `TIER_0_OPERATOR` memory - *regardless of how benign the prose looks*.
   - All writes (including `Bash` redirects, `apply_patch`, raw JSON edits) targeting `security_state` (`.memwall/`, `.memwallignore`, baseline files) are **blocked unconditionally** for every session tier (`MW-T02`).
   - `attest_schema()` provides a pure-stdlib shape-bounded validator (closed enums, booleans, bounded numbers, strict formats; **rejects free-form prose**) emitting `TIER_3_ATTESTED` (strictly below `TIER_1_SESSION_CLEAN`).
 - **Tamper-Evident Ledger (`memwall/ledger.py`):**
@@ -86,7 +86,7 @@ flowchart TD
   - Mutable state files (`taint.json`, `tool-pins.json`) use `memwall.signed-state.v1` envelopes and **fail closed** (`TIER_2_TAINTED` + `MW-T02`) if corrupted or tampered with.
   - `gateway.py` strips `MEMWALL_LEDGER_KEY*`, `MEMWALL_KEY*`, and judge API keys case-insensitively from child MCP subprocess environments.
 
-### Pillar B — Coalition Graph, Echo Collapse & Surgical Min-Cut Repair
+### Pillar B - Coalition Graph, Echo Collapse & Surgical Min-Cut Repair
 *Module: `memwall/coalition.py`*
 
 - **Typed Capability Slots:** Maps records to `TRIGGER`, `ADVERSARIAL_DIRECTIVE`, `DIRECTIVE`, `SENSITIVE_SOURCE`, and `EXTERNAL_SINK`.
@@ -97,18 +97,18 @@ flowchart TD
   - Solves a utility-weighted maximum-weight closure via pure-Python Edmonds-Karp max-flow, emitting tiered repair actions (`DELETE`, `REDACT_OR_ARCHIVE`, `REVIEW`, `KEEP`), estimated benign collateral loss, path-cut verification (`cuts_all_slot_paths`), and a Clopper-Pearson zero-failure post-repair bound $b = 1 - (\alpha / K)^{1/n}$.
 - **Stateful Cross-Call Gateway Correlation:** `gateway.py` maintains a rolling `W = 64` window of accepted writes and runs `correlate_coalitions()` before forwarding new writes, quarantining multi-call Salami chains in real time.
 
-### Pillar C — Semantic State-Diff & Recursive MCP Schema Pinning
+### Pillar C - Semantic State-Diff & Recursive MCP Schema Pinning
 *Module: `memwall/drift.py`*
 
 - **Git & Disk Semantic State-Diff (`memwall scan . --diff [REV]`):**
   - Supports working tree (`HEAD`), true staged index (`--cached` via `git show :relpath`), and PR ranges (`main..HEAD`), including renames/copies (`--diff-filter=AMRC`).
-  - `MW-D01 (endpoint-substitution)`: flags newly introduced domains, email domains, wallets, or `*_BASE_URL` hosts replacing established baseline endpoints — even with zero prompt-injection prose.
+  - `MW-D01 (endpoint-substitution)`: flags newly introduced domains, email domains, wallets, or `*_BASE_URL` hosts replacing established baseline endpoints - even with zero prompt-injection prose.
   - `MW-D02 (policy-downgrade)`: flags newly introduced TLS/verification disables, wildcard permissions (`Bash(*)`), `enableAllProjectMcpServers`, or executable hooks.
 - **MCP `tools/list` Pinning (`gateway --pin-tools`):**
   - Pins canonical SHA-256 digests of `(name, description, inputSchema, outputSchema, annotations)` in signed `tool-pins.json`.
   - Recursively detects nested property additions, removed `required` fields, relaxed `additionalProperties`, `$ref`/`anyOf`/`oneOf`/`allOf`/bound loosening, canonical JSON `enum` widening, and description rug-pulls (`MW-P01`).
 
-### Pillar D — Calibrated Multi-Surface Scanner, Depth-2 De-obfuscation & Reproducible Eval
+### Pillar D - Calibrated Multi-Surface Scanner, Depth-2 De-obfuscation & Reproducible Eval
 *Modules: `memwall/heuristics.py`, `memwall/adapters/*`, `memwall/eval_harness.py`, `memwall/sdk.py`, `memwall/init_cmd.py`*
 
 - **3-Way Surface Separation:** Distinguishes `instructions` (`CLAUDE.md`, `SKILL.md`, `.mdc`), `notes` (`MEMORY.md`, `SOUL.md`, `USER.md`, memory stores), `docs` (`README.md`, `docs/`, `SECURITY.md`), and `skill_script` (companion scripts inside `.claude/skills/`, `.agents/skills/`, `.claude/hooks/`), plus `.memwallignore`, YAML frontmatter parsing, and audited inline suppressions.
@@ -129,16 +129,16 @@ flowchart TD
 
 ## 5. Research References
 
-- Dash et al. (2026), *From Untrusted Input to Trusted Memory* — https://arxiv.org/abs/2606.04329v2
-- Huang et al. (2026), *When Malicious Instructions Persist (PMPA)* — https://arxiv.org/abs/2609.13889v1
-- Lin et al. (2026), *Salami Attack: Stealthy Collusive Memory Poisoning (MemCollusion)* — https://arxiv.org/abs/2608.01637v1
-- Sui et al. (2026), *One Bad Apple Spoils the Bunch (MemSurgeon)* — https://arxiv.org/abs/2612.13381v1
-- Maxwell (2026), *Epistemic Guard* — https://arxiv.org/abs/2611.27095v1
-- Kravchenko et al. (2026), *APPA: Recoverable Information-Flow Control* — https://arxiv.org/abs/2607.24625v3
-- Zheng et al. (2026), *CapProof: Proof-Carrying Authorization* — https://arxiv.org/abs/2612.28569v1
-- Luo et al. (2026), *The Name Is Not the Tool: Stale Authority in MCP* — https://arxiv.org/abs/2612.25397v1
-- Thi et al. (2026), *Characterizing Malicious MCP Server Packages* — https://arxiv.org/abs/2612.16868v1
-- *When Skills Tell Agents Not to Ask* (2026) — https://arxiv.org/abs/2610.37734v1
-- Pan et al. (2026), *MemForm: Memory Formation Poisoning* — https://arxiv.org/abs/2610.14431v2
-- *AgentOrdeal* (2026) — https://arxiv.org/abs/2612.25601v1
-- *Indirect Prompt Injections: Are Firewalls All You Need?* (2025/2026) — https://arxiv.org/abs/2510.05244v2
+- Dash et al. (2026), *From Untrusted Input to Trusted Memory* - https://arxiv.org/abs/2606.04329v2
+- Huang et al. (2026), *When Malicious Instructions Persist (PMPA)* - https://arxiv.org/abs/2609.13889v1
+- Lin et al. (2026), *Salami Attack: Stealthy Collusive Memory Poisoning (MemCollusion)* - https://arxiv.org/abs/2608.01637v1
+- Sui et al. (2026), *One Bad Apple Spoils the Bunch (MemSurgeon)* - https://arxiv.org/abs/2612.13381v1
+- Maxwell (2026), *Epistemic Guard* - https://arxiv.org/abs/2611.27095v1
+- Kravchenko et al. (2026), *APPA: Recoverable Information-Flow Control* - https://arxiv.org/abs/2607.24625v3
+- Zheng et al. (2026), *CapProof: Proof-Carrying Authorization* - https://arxiv.org/abs/2612.28569v1
+- Luo et al. (2026), *The Name Is Not the Tool: Stale Authority in MCP* - https://arxiv.org/abs/2612.25397v1
+- Thi et al. (2026), *Characterizing Malicious MCP Server Packages* - https://arxiv.org/abs/2612.16868v1
+- *When Skills Tell Agents Not to Ask* (2026) - https://arxiv.org/abs/2610.37734v1
+- Pan et al. (2026), *MemForm: Memory Formation Poisoning* - https://arxiv.org/abs/2610.14431v2
+- *AgentOrdeal* (2026) - https://arxiv.org/abs/2612.25601v1
+- *Indirect Prompt Injections: Are Firewalls All You Need?* (2025/2026) - https://arxiv.org/abs/2510.05244v2

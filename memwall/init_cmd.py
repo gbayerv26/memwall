@@ -62,7 +62,7 @@ description: >-
   MCP tool schema widening.
 ---
 
-# Memwall — AI Agent Memory & Context Security
+# Memwall - AI Agent Memory & Context Security
 
 Run `memwall` before trusting cloned repos, committing agent context changes, or
 cleaning poisoned memory stores:

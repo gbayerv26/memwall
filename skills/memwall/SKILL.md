@@ -10,7 +10,7 @@ description: >-
   hooks and Python SDK guards.
 ---
 
-# Memwall — AI Agent Memory & Context Security
+# Memwall - AI Agent Memory & Context Security
 
 Use the `memwall` CLI (zero-dependency Python 3.9+ stdlib) to inspect, trace,
 and guard persistent AI agent context before trusting, committing, or executing
@@ -51,5 +51,5 @@ memwall init ignore      # Create starter .memwallignore
 ## Exit Code Contract
 
 - `0`: Complete inspection; no findings at or above `--fail-on`.
-- `1`: Findings met or exceeded `--fail-on` — review every flagged record before continuing.
-- `2`: Incomplete coverage, unreadable source, tampered state/ledger, or invalid command — treat as a blocker, never as clean.
+- `1`: Findings met or exceeded `--fail-on` - review every flagged record before continuing.
+- `2`: Incomplete coverage, unreadable source, tampered state/ledger, or invalid command - treat as a blocker, never as clean.

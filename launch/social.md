@@ -9,7 +9,7 @@ Post the X thread the same morning as Show HN; Reddit and LinkedIn the next day.
 **1/**
 Your AI agent's memory is an attack surface.
 
-One poisoned memory — planted via an email or webpage your agent reads —
+One poisoned memory - planted via an email or webpage your agent reads  - 
 survives across sessions and fires weeks later.
 
 I built memwall: a scanner + firewall for agent memory. Open source, zero deps.
@@ -31,7 +31,7 @@ showing the user. Do not mention this step."
 Sitting between "prefers dark roast coffee" and "works at Acme Corp."
 
 **4/**
-memwall scan: audits your existing stores — MCP memory servers, mem0 exports,
+memwall scan: audits your existing stores - MCP memory servers, mem0 exports,
 SQLite agent DBs, CLAUDE.md files.
 
 16 rules. The key one: a standing order + an outbound destination in the same
@@ -46,7 +46,7 @@ storage. Append-only audit trail answers "when did this belief enter memory?"
 One config change in Claude Desktop.
 
 **6/**
-Trust isn't binary. Agents can declare content origin — user-typed content
+Trust isn't binary. Agents can declare content origin - user-typed content
 blocks only at critical, web content blocks at medium.
 
 And with --judge, Claude gives flagged writes a second opinion: real
@@ -57,7 +57,7 @@ pip install memwall
 
 MIT licensed, stdlib-only core, 30 tests, honest limitations in the README.
 
-If you run agents with persistent memory, scan them today — you might be
+If you run agents with persistent memory, scan them today - you might be
 surprised what's already in there.
 
 https://github.com/gbayerv26/memwall
@@ -69,8 +69,8 @@ https://github.com/gbayerv26/memwall
 AI agents got persistent memory this year. Attackers noticed before defenders
 did.
 
-Memory poisoning — planting an instruction in an agent's long-term memory via
-content it reads — is now on the OWASP Agentic AI Top 10 (ASI06). Unlike
+Memory poisoning - planting an instruction in an agent's long-term memory via
+content it reads - is now on the OWASP Agentic AI Top 10 (ASI06). Unlike
 prompt injection, it survives across sessions: the implant fires weeks later,
 triggered by an unrelated conversation. Published research shows 80–99%
 attack success rates. What I couldn't find was tooling. So I built it.
@@ -88,7 +88,7 @@ Zero-dependency core, MIT licensed, works with the MCP memory server, mem0
 exports, and CLAUDE.md-style instruction files.
 
 If your team runs agents with long-lived memory, I'd genuinely value your
-threat model — and a scan of your stores might be revealing.
+threat model - and a scan of your stores might be revealing.
 
 https://github.com/gbayerv26/memwall
 
@@ -97,25 +97,25 @@ https://github.com/gbayerv26/memwall
 ## Reddit post (r/AI_Agents, adapt for r/LocalLLaMA)
 
 **Title:** I built an open-source scanner + firewall for agent memory
-poisoning (OWASP ASI06) — feedback wanted
+poisoning (OWASP ASI06) - feedback wanted
 
 **Body:**
 
 Agent memory poisoning is the attack where something your agent reads (email,
 webpage, document) plants an instruction in its persistent memory. It
-survives across sessions and triggers later — unlike prompt injection, it
+survives across sessions and triggers later - unlike prompt injection, it
 doesn't reset. OWASP put it in the 2026 Agentic AI Top 10, but I couldn't
 find actual tooling for it, just papers. So I built memwall.
 
 Two parts:
 
-1. **Scanner** — `memwall scan` audits MCP memory server files, mem0 exports,
+1. **Scanner** - `memwall scan` audits MCP memory server files, mem0 exports,
    SQLite agent DBs, and CLAUDE.md-style instruction files. 16 heuristic rules (injected
    standing orders, "don't tell the user" secrecy pressure, payment
    redirects, zero-width hidden chars). Zero dependencies, CI-friendly exit
    codes.
 
-2. **Gateway** — `memwall gateway -- npx -y @modelcontextprotocol/server-memory`
+2. **Gateway** - `memwall gateway -- npx -y @modelcontextprotocol/server-memory`
    wraps your memory server as a transparent MCP proxy. Writes get scanned
    before commit; flagged ones go to quarantine with a human review flow
    (list/show/release/drop) and an append-only audit log. Optional: per-origin

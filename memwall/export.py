@@ -126,7 +126,7 @@ def write_html(result: ScanResult, path: str) -> None:
         sev = rep.max_severity.name
         findings = "".join(
             f'<li><code>{f.rule_id}</code> {html.escape(f.rule_name)} '
-            f'<em>({f.severity.name})</em> — {html.escape(f.message)}</li>'
+            f'<em>({f.severity.name})</em> - {html.escape(f.message)}</li>'
             for f in sorted(rep.findings, key=lambda f: f.severity, reverse=True)
         )
         rows.append(f"""

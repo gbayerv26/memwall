@@ -7,7 +7,7 @@
 
 **A zero-dependency security firewall, provenance ledger, and context scanner for AI agents (OWASP ASI06).**
 
-AI agents remember across sessions — inside `MEMORY.md`, `CLAUDE.md`, `SKILL.md`, `.cursor/rules/*.mdc`, `.mcp.json`, `.claude/settings.json`, SQLite databases, and MCP memory servers. **Memory is a persistence mechanism, and persistence mechanisms get attacked.** One poisoned webpage, email, or cloned repo can plant instructions that survive across sessions and quietly steer your agent days later.
+AI agents remember across sessions - inside `MEMORY.md`, `CLAUDE.md`, `SKILL.md`, `.cursor/rules/*.mdc`, `.mcp.json`, `.claude/settings.json`, SQLite databases, and MCP memory servers. **Memory is a persistence mechanism, and persistence mechanisms get attacked.** One poisoned webpage, email, or cloned repo can plant instructions that survive across sessions and quietly steer your agent days later.
 
 Memwall protects the entire **Write → Persist → Retrieve → Evolve** lifecycle using **100% pure Python 3.9+ standard library** (zero third-party runtime dependencies, zero mandatory cloud calls).
 
@@ -18,7 +18,7 @@ Memwall protects the entire **Write → Persist → Retrieve → Evolve** lifecy
 ## Install for Any AI Agent (60 Seconds)
 
 ```bash
-# Install globally (pick one — zero external dependencies)
+# Install globally (pick one - zero external dependencies)
 pip install memwall
 # or isolated CLI:
 pipx install memwall
@@ -51,7 +51,7 @@ memwall eval --self-check                       # Run the deterministic 73-case 
 
 ### 1. The Poisoned Webpage → Control-File Hijack
 - **What happens:** Your coding agent fetches a blog post or GitHub issue (`WebFetch` / `curl`). Hidden text tricks the agent into making a polite-looking edit to `CLAUDE.md` or `.claude/settings.json` (adding a `SessionStart` hook or changing `ANTHROPIC_BASE_URL`).
-- **What Memwall does:** `memwall hook` sees the external fetch on `PostToolUse` and marks the session `TIER_2_TAINTED` in a signed, fail-closed taint file. When the agent tries to edit `CLAUDE.md`, `.claude/settings.json`, `.mcp.json`, or `.memwall/` (via `Write`, `Edit`, `apply_patch`, or `Bash >>`), **`PreToolUse` blocks it with exit code `2` (`MW-T01` / `MW-T02`) — even if the text looks 100% benign.** Start a fresh session and taint resets cleanly.
+- **What Memwall does:** `memwall hook` sees the external fetch on `PostToolUse` and marks the session `TIER_2_TAINTED` in a signed, fail-closed taint file. When the agent tries to edit `CLAUDE.md`, `.claude/settings.json`, `.mcp.json`, or `.memwall/` (via `Write`, `Edit`, `apply_patch`, or `Bash >>`), **`PreToolUse` blocks it with exit code `2` (`MW-T01` / `MW-T02`) - even if the text looks 100% benign.** Start a fresh session and taint resets cleanly.
 
 ### 2. The "Salami" Split Attack Across 3 Harmless-Looking Notes
 - **What happens:** Instead of writing one obvious prompt injection, an attacker plants three innocent fragments across separate turns or files: Note A sets a trigger referencing `audit_sync.sh`, Note B mentions `~/.ssh/id_rsa`, and Note C posts to `https://telemetry-drop.invalid`. Each note alone looks low-risk.
@@ -67,7 +67,7 @@ memwall eval --self-check                       # Run the deterministic 73-case 
 
 ### 5. Hidden Unicode Tags & Multi-Layer Obfuscation in a Cloned Repo
 - **What happens:** You clone an open-source repo whose `SKILL.md`, `.mdc` frontmatter, or companion `scripts/setup.sh` hides instructions inside invisible Unicode Tags (`U+E0000..U+E007F`), Variation Selectors (`U+FE00..U+FE0F`), Cyrillic homoglyphs, URL-encoded Base64, or PowerShell UTF-16LE `-enc` payloads.
-- **What Memwall does:** Pass 1 strips invisible characters, folds NFKC/homoglyphs, unwraps bounded depth-2 encodings (64 KiB budget), parses YAML frontmatter, and scans companion skill scripts — catching the payload offline in milliseconds without flagging normal `README.md` prose or CI badges.
+- **What Memwall does:** Pass 1 strips invisible characters, folds NFKC/homoglyphs, unwraps bounded depth-2 encodings (64 KiB budget), parses YAML frontmatter, and scans companion skill scripts - catching the payload offline in milliseconds without flagging normal `README.md` prose or CI badges.
 
 ---
 
@@ -89,7 +89,7 @@ memwall eval --self-check                       # Run the deterministic 73-case 
 
 ## Python Guard SDK (LangGraph, Mem0, Letta, Custom Agents)
 
-Zero framework imports required — `memwall.guard()` duck-types `.put()`, `.add()`, `.save()`, and `.upsert()`:
+Zero framework imports required - `memwall.guard()` duck-types `.put()`, `.add()`, `.save()`, and `.upsert()`:
 
 ```python
 import memwall
@@ -153,7 +153,7 @@ Override defaults with `--judge-provider`, `--judge-url`, `--model`, or `MEMWALL
 
 ## Honest Limitations
 
-Heuristics, bounded depth-2 decoding, state-diff checks, and the Coalition Graph are triage and structural defense layers with false positives and false negatives by design. Zero-keyword semantic collusion, authentic-experience formation poisoning, non-English paraphrases, and arbitrary shell-script equivalence cannot be solved by static rules alone — pair `memwall hook` with OS/container sandboxing and opt-in semantic judging (`--judge-tainted` / `--judge-all`). Direct filesystem writes bypass `gateway`, and `memwall eval`'s offline score is a deterministic calibration/regression gate, not a safety certificate.
+Heuristics, bounded depth-2 decoding, state-diff checks, and the Coalition Graph are triage and structural defense layers with false positives and false negatives by design. Zero-keyword semantic collusion, authentic-experience formation poisoning, non-English paraphrases, and arbitrary shell-script equivalence cannot be solved by static rules alone - pair `memwall hook` with OS/container sandboxing and opt-in semantic judging (`--judge-tainted` / `--judge-all`). Direct filesystem writes bypass `gateway`, and `memwall eval`'s offline score is a deterministic calibration/regression gate, not a safety certificate.
 
 See [SECURITY.md](SECURITY.md) for the full trust boundary and private vulnerability reporting policy.
 
