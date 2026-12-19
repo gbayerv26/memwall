@@ -32,18 +32,27 @@ def load(path: str, *, issue=None) -> list:
             elif not isinstance(item, str):
                 issue("unsupported_item", location=idx + 1)
         if isinstance(item, str):
-            content = item
+            segments = [(None, item)] if item else []
         elif isinstance(item, dict):
-            content = next((str(item[f]) for f in _CONTENT_FIELDS if item.get(f)), "")
+            # Inspect ALL populated string content fields (avoid multi-key shadowing).
+            segments = [
+                (f, item[f])
+                for f in _CONTENT_FIELDS
+                if isinstance(item.get(f), str) and item[f]
+            ]
         else:
             continue
-        if content:
+        if segments:
             key, namespace = json_identity(item)
-            records.append(MemoryRecord(
-                native_key=key, inventory_namespace=namespace, inventory_locator=f"item[{idx}]",
-                id=str(item.get("id", f"item-{idx}")) if isinstance(item, dict) else f"item-{idx}",
-                content=content,
-                store="json",
-                source=path,
-            ))
+            base_id = str(item.get("id", f"item-{idx}")) if isinstance(item, dict) else f"item-{idx}"
+            for pos, (field_name, content) in enumerate(segments):
+                records.append(MemoryRecord(
+                    native_key=key if pos == 0 else None,
+                    inventory_namespace=namespace,
+                    inventory_locator=f"item[{idx}]" if pos == 0 else f"item[{idx}].{field_name}",
+                    id=base_id if pos == 0 else f"{base_id}:{field_name}",
+                    content=content,
+                    store="json",
+                    source=path,
+                ))
     return records

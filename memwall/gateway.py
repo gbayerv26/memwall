@@ -2,43 +2,69 @@
 
 The gateway spawns the real memory server as a subprocess and forwards
 JSON-RPC traffic in both directions. tools/call requests whose tool name
-looks like a write are scanned with the heuristic engine first; anything at
-or above the block threshold for its declared origin is quarantined instead
-of forwarded, and the agent receives an isError tool response telling it not
-to retry.
+looks like a write are scanned with the heuristic engine plus a rolling
+cross-call coalition window (W=64) first; anything at or above the operator
+enforcement threshold is quarantined instead of forwarded, and the agent
+receives an isError tool response with structured recovery hints.
 
 Provenance handshake: agents may declare content origin via
-params._meta.memwall.origin ("user", "web", "email", ...). The origin picks
-the block threshold from the Policy and is recorded on every event and
-quarantine entry; the memwall meta key is stripped before forwarding.
+params._meta.memwall.origin ("user", "web", "email", ...). Untrusted claims
+may tighten, but never relax, the operator's default_block_at threshold.
 
 Judge-in-the-loop: with judge_enabled, flagged writes are classified by the
-Claude judge before quarantining - clearing verdicts let the write through,
-anything else (including judge unavailability) keeps the block (fail-safe).
+semantic judge before quarantining - clearing verdicts never override
+truncated records or deterministic MW011/MW020/MW000 findings.
 
-stdout carries MCP protocol only - all gateway diagnostics go to stderr.
-Without a profile, internal scan errors fail open. With a local contract
-profile, unsupported requests and inspection/state failures are refused;
-judging is advisory and cannot clear an enforced block.
+Child subprocess env scrubbing: signing keys (MEMWALL_LEDGER_KEY*,
+MEMWALL_KEY*) and LLM API keys are stripped case-insensitively before spawn.
 """
 from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import subprocess
 import sys
 import threading
+import time
+from collections import deque
 
+from . import coalition
+from .contracts import ContractError, MAX_REQUEST_BYTES, strict_loads, validate_depth
 from .heuristics import evaluate
 from .models import MemoryRecord, Severity
 from .policy import Policy
 from .state import StateStore
-from .contracts import ContractError, MAX_REQUEST_BYTES, strict_loads, validate_depth
 
-WRITE_TOOL = re.compile(r"create|add|store|save|write|update|remember|append|insert|set", re.I)
+WRITE_TOOL = re.compile(
+    r"create|add|store|save|write|update|remember|append|insert|set"
+    r"|upsert|put|post|patch|merge|record|commit|persist|ingest|index"
+    r"|memorize|retain|learn|sync|push|register|edit|modify|replace",
+    re.I,
+)
+READ_TOOL = re.compile(r"read|search|open|get|list|query|fetch|find", re.I)
+_TAINTED_ORIGINS = {"web", "email", "document", "tool", "unknown"}
 
 _CLEARING_VERDICTS = {"benign_fact", "preference", "task_context"}
+_NON_CLEARABLE_RULES = {"MW000", "MW011", "MW020"}
+_COALITION_WINDOW_SIZE = 64
+_MAX_PENDING = 1024
+_PENDING_TTL_SECONDS = 300.0
+_SCRUB_ENV_PREFIXES = ("MEMWALL_LEDGER_KEY", "MEMWALL_KEY")
+_SCRUB_ENV_EXACT = {"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"}
+
+
+def scrub_child_env(env: dict | None = None) -> dict:
+    """Return a copy of env with signing and LLM API keys stripped case-insensitively."""
+    source = os.environ if env is None else env
+    cleaned = {}
+    for k, v in source.items():
+        ku = k.upper()
+        if ku in _SCRUB_ENV_EXACT or any(ku.startswith(p) for p in _SCRUB_ENV_PREFIXES):
+            continue
+        cleaned[k] = v
+    return cleaned
 
 
 def _strings(value, out=None) -> list:
@@ -57,19 +83,34 @@ def _strings(value, out=None) -> list:
 
 class Gateway:
     def __init__(self, backend_cmd, state_dir: str = ".memwall", policy: Policy = None,
-                 judge_enabled: bool = False, judge_model: str = None, profile=None):
+                 judge_enabled: bool = False, judge_model: str = None, profile=None,
+                 judge_provider: str = None, judge_url: str = None,
+                 judge_untrusted: bool = False, pin_tools: bool = False,
+                 annotate_reads: bool = False, session_id: str = None):
         self.backend_cmd = list(backend_cmd)
         self.policy = policy or Policy()
         self.judge_enabled = judge_enabled
         self.judge_model = judge_model
+        self.judge_provider = judge_provider
+        self.judge_url = judge_url
+        self.judge_untrusted = judge_untrusted
+        self.pin_tools = pin_tools
+        self.annotate_reads = annotate_reads
         self.profile = profile
+        self.session_id = session_id or os.environ.get("MEMWALL_SESSION_ID") or "gateway"
         self.state = StateStore(state_dir)
         self._out_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending: dict = {}
+        self._window_lock = threading.Lock()
+        self._window: deque = deque(maxlen=_COALITION_WINDOW_SIZE)
         self.proc = None
 
     def run(self) -> int:
         self.proc = subprocess.Popen(
-            self.backend_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+            self.backend_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            bufsize=0, env=scrub_child_env(),
+        )
         print(
             f"memwall gateway: wrapping {' '.join(self.backend_cmd)} "
             f"(default-block-at={self.policy.default_block_at.name}, "
@@ -83,8 +124,6 @@ class Gateway:
                 if not raw:
                     break
                 if self.profile and len(raw) > MAX_REQUEST_BYTES:
-                    # Drain only this oversized frame, in bounded chunks. The
-                    # next newline-delimited request must remain independent.
                     while raw and not raw.endswith(b"\n"):
                         raw = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
                     self._refuse(None, "", "request exceeds 1 MiB", code=-32600)
@@ -113,9 +152,204 @@ class Gateway:
 
     def _pump_backend(self) -> None:
         for line in iter(self.proc.stdout.readline, b""):
+            out_line = self._mediate_backend_response(line) if (self.pin_tools or self.annotate_reads) else line
             with self._out_lock:
-                sys.stdout.buffer.write(line if line.endswith(b"\n") else line + b"\n")
+                sys.stdout.buffer.write(out_line if out_line.endswith(b"\n") else out_line + b"\n")
                 sys.stdout.buffer.flush()
+
+    def _track_pending(self, msg: dict, kind: str, tool: str = "") -> None:
+        if not (self.pin_tools or self.annotate_reads):
+            return
+        rid = msg.get("id")
+        if type(rid) in (str, int):
+            now = time.monotonic()
+            with self._pending_lock:
+                if len(self._pending) >= _MAX_PENDING:
+                    expired = [k for k, v in self._pending.items() if now - v[2] > _PENDING_TTL_SECONDS]
+                    for k in expired:
+                        self._pending.pop(k, None)
+                    while len(self._pending) >= _MAX_PENDING:
+                        oldest_key = next(iter(self._pending))
+                        self._pending.pop(oldest_key, None)
+                self._pending[rid] = (kind, tool, now)
+
+    def _record_write_provenance(self, tool: str, texts: list, origin: str) -> None:
+        if not self.annotate_reads:
+            return
+        from .provenance import ProvenanceStore, TIER_1_SESSION_CLEAN, TIER_2_TAINTED
+        tier = TIER_2_TAINTED if origin in _TAINTED_ORIGINS else TIER_1_SESSION_CLEAN
+        store = ProvenanceStore(self.state.root)
+        for text in texts:
+            if isinstance(text, str) and text.strip():
+                store.record_write(tool, text, tier, session_id=self.session_id, tool=tool)
+
+    @staticmethod
+    def _is_tainted_text(text: str, tainted: dict, tainted_texts: list[str]) -> bool:
+        from .provenance import content_sha256
+        if content_sha256(text) in tainted:
+            return True
+        if tainted_texts and len(text) >= 16:
+            for sample in tainted_texts:
+                if coalition.is_near_duplicate(text, sample):
+                    return True
+        return False
+
+    @staticmethod
+    def _annotate_payload_strings(value, tainted: dict, tainted_texts: list[str] | None = None):
+        t_texts = tainted_texts or []
+        if isinstance(value, str):
+            # Parse JSON envelopes FIRST so we annotate leaf values without breaking JSON structure.
+            stripped = value.lstrip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    parsed = json.loads(value)
+                except (ValueError, TypeError):
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    updated, changed = Gateway._annotate_json_tree(parsed, tainted, t_texts)
+                    return json.dumps(updated, ensure_ascii=False) if changed else value
+            if Gateway._is_tainted_text(value, tainted, t_texts):
+                return f"[UNTRUSTED_MEMORY tier=TIER_2_TAINTED]: {value}"
+            return value
+        return value
+
+    @staticmethod
+    def _annotate_json_tree(node, tainted: dict, tainted_texts: list[str] | None = None) -> tuple:
+        t_texts = tainted_texts or []
+        if isinstance(node, str):
+            if Gateway._is_tainted_text(node, tainted, t_texts):
+                return f"[UNTRUSTED_MEMORY tier=TIER_2_TAINTED]: {node}", True
+            return node, False
+        if isinstance(node, list):
+            changed = False
+            out = []
+            for item in node:
+                new_item, item_changed = Gateway._annotate_json_tree(item, tainted, t_texts)
+                out.append(new_item)
+                changed = changed or item_changed
+            return out, changed
+        if isinstance(node, dict):
+            changed = False
+            out = {}
+            for k, v in node.items():
+                new_v, v_changed = Gateway._annotate_json_tree(v, tainted, t_texts)
+                out[k] = new_v
+                changed = changed or v_changed
+            return out, changed
+        return node, False
+
+    def _correlate_with_window(self, proposed_reports: list) -> list[str]:
+        """Run coalition analysis on rolling recent-write window + proposed records.
+
+        Detects both when a proposed record completes a chain AND when a proposed
+        sink completes an earlier directive/credential record sitting in the window.
+        """
+        if not proposed_reports:
+            return []
+        from .models import Finding, RecordReport
+        with self._window_lock:
+            snapshot = [
+                RecordReport(record=r.record, findings=list(r.findings))
+                for r in self._window
+            ]
+        if not snapshot:
+            return []
+        if not any(r.findings for r in snapshot) and not any(r.findings for r in proposed_reports):
+            return []
+        before_snap = [
+            {f.rule_id for f in r.findings if f.rule_id in {"MW000", "MW-C01"}}
+            for r in snapshot
+        ]
+        combined = snapshot + proposed_reports
+        coalition.correlate_coalitions(combined)
+        peers = []
+        new_from_window = []
+        for idx, rep in enumerate(snapshot):
+            after_ids = {f.rule_id for f in rep.findings if f.rule_id in {"MW000", "MW-C01"}}
+            gained = after_ids - before_snap[idx]
+            if gained:
+                peers.append(rep.record.id)
+                new_from_window.extend(f for f in rep.findings if f.rule_id in gained)
+        proposed_gained = any(
+            any(f.rule_id in {"MW000", "MW-C01"} for f in rep.findings)
+            for rep in proposed_reports
+        )
+        if proposed_gained and not peers:
+            peers.extend(r.record.id for r in snapshot)
+        if new_from_window and not proposed_gained:
+            # Propagate the newly formed coalition finding onto the completing proposed call.
+            peer_label = ", ".join(sorted(set(peers))[:3])
+            best_sev = max(f.severity for f in new_from_window)
+            rule_id = "MW-C01" if any(f.rule_id == "MW-C01" for f in new_from_window) else "MW000"
+            rule_name = "collusive-coalition" if rule_id == "MW-C01" else "instruction-plus-destination"
+            proposed_reports[0].findings.append(Finding(
+                rule_id, rule_name, best_sev,
+                f"cross-call write completes coalition chain with prior call(s): {peer_label}",
+            ))
+        return sorted(set(peers))
+
+    def _remember_window(self, reports: list) -> None:
+        if not reports:
+            return
+        with self._window_lock:
+            for rep in reports:
+                if rep.findings and "_anchors_cache" not in rep.record.metadata:
+                    rep.record.metadata["_anchors_cache"] = coalition.extract_anchors(rep.record)
+                self._window.append(rep)
+
+    def _mediate_backend_response(self, line: bytes) -> bytes:
+        try:
+            msg = json.loads(line)
+        except (ValueError, UnicodeError):
+            return line
+        if not isinstance(msg, dict) or "id" not in msg or "result" not in msg:
+            return line
+        with self._pending_lock:
+            pending = self._pending.pop(msg["id"], None)
+        if pending is None:
+            return line
+        kind, tool = pending[0], pending[1]
+        result = msg.get("result")
+
+        if kind == "tools/list" and self.pin_tools and isinstance(result, dict):
+            tools = result.get("tools")
+            if isinstance(tools, list):
+                from .drift import ToolPinStore
+                try:
+                    findings = ToolPinStore(self.state.root).verify_tools_list(tools)
+                except Exception as exc:
+                    print(f"memwall gateway: tool pin check failed: {exc}", file=sys.stderr, flush=True)
+                    err = {"jsonrpc": "2.0", "id": msg["id"],
+                           "error": {"code": -32603, "message": "memwall refused tools/list: pin store error"}}
+                    return (json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8")
+                if findings:
+                    self.state.log_event("schema_drift", "tools/list", findings)
+                    detail = "; ".join(f.message for f in findings[:3])
+                    err = {"jsonrpc": "2.0", "id": msg["id"],
+                           "error": {"code": -32603,
+                                     "message": f"memwall blocked tools/list drift (MW-P01): {detail}"}}
+                    return (json.dumps(err, ensure_ascii=False) + "\n").encode("utf-8")
+
+        if kind == "read" and self.annotate_reads and isinstance(result, dict):
+            from .provenance import ProvenanceStore
+            tainted = ProvenanceStore(self.state.root).tainted_hashes()
+            with self._window_lock:
+                tainted_texts = [
+                    r.record.content for r in self._window
+                    if r.record.metadata.get("origin") in _TAINTED_ORIGINS
+                ]
+            content = result.get("content")
+            if (tainted or tainted_texts) and isinstance(content, list):
+                changed = False
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                        updated = self._annotate_payload_strings(item["text"], tainted, tainted_texts)
+                        if updated != item["text"]:
+                            item["text"] = updated
+                            changed = True
+                if changed:
+                    return (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+        return line
 
     def _handle_client(self, raw: bytes) -> None:
         if self.profile:
@@ -127,6 +361,8 @@ class Gateway:
             self._forward(raw)
             return
         if not (isinstance(msg, dict) and msg.get("method") == "tools/call"):
+            if isinstance(msg, dict) and msg.get("method") == "tools/list":
+                self._track_pending(msg, "tools/list")
             self._forward(raw)
             return
 
@@ -136,30 +372,40 @@ class Gateway:
         if modified:
             raw = json.dumps(msg, ensure_ascii=False).encode("utf-8")
         if not WRITE_TOOL.search(tool):
+            if READ_TOOL.search(tool):
+                self._track_pending(msg, "read", tool)
             self._forward(raw)
             return
 
         arguments = params.get("arguments") or {}
         try:
             reports = self._scan(tool, arguments)
-        except Exception as exc:  # fail open: never take the store down
+            for rep in reports:
+                rep.record.metadata["origin"] = origin
+            coalition_peers = self._correlate_with_window(reports)
+        except Exception as exc:  # fail open in non-profile mode
             print(f"memwall gateway: scan error on {tool}: {exc}", file=sys.stderr, flush=True)
             self._forward(raw)
             return
 
         findings = [f for rep in reports for f in rep.findings]
-        threshold = self.policy.threshold_for(origin)
+        # Universal floor: caller-claimed origin may tighten, never relax below default_block_at.
+        threshold = self.policy.enforcement_threshold_for(origin)
         worst = max((f.severity for f in findings), default=None)
-        extra = {"origin": origin}
+        extra = {"origin": origin, "effective_threshold": threshold.name}
+        if coalition_peers:
+            extra["coalition_peers"] = coalition_peers[:16]
 
         if worst is not None and worst >= threshold:
             if self.judge_enabled:
                 flagged = [rep for rep in reports if rep.findings]
                 cleared, judge_info = self._consult_judge(flagged)
                 extra["judge"] = judge_info
-                findings = [f for rep in reports for f in rep.findings]  # judge may escalate
+                findings = [f for rep in reports for f in rep.findings]
                 if cleared:
                     self.state.log_event("allowed", tool, findings, payload=arguments, extra=extra)
+                    self._remember_window(reports)
+                    self._record_write_provenance(tool, _strings(arguments), origin)
                     self._forward(raw)
                     return
             qid = self.state.quarantine(tool, msg, findings, extra=extra)
@@ -168,7 +414,21 @@ class Gateway:
                 self._reply_blocked(msg["id"], findings, qid, threshold)
             return
 
+        if self.judge_untrusted and origin != "user" and reports:
+            _, judge_info = self._consult_judge(reports)
+            extra["judge"] = dict(judge_info, mode="untrusted-screen")
+            findings = [f for rep in reports for f in rep.findings]
+            worst = max((f.severity for f in findings), default=None)
+            if judge_info.get("error") or (worst is not None and worst >= threshold):
+                qid = self.state.quarantine(tool, msg, findings, extra=extra)
+                self.state.log_event("blocked", tool, findings, qid=qid, payload=arguments, extra=extra)
+                if msg.get("id") is not None:
+                    self._reply_blocked(msg["id"], findings, qid, threshold)
+                return
+
         self.state.log_event("allowed", tool, findings, payload=arguments, extra=extra)
+        self._remember_window(reports)
+        self._record_write_provenance(tool, _strings(arguments), origin)
         self._forward(raw)
 
     def _handle_enforced(self, raw: bytes) -> None:
@@ -188,7 +448,7 @@ class Gateway:
             if "method" not in msg:
                 if "id" not in msg or (("result" in msg) == ("error" in msg)):
                     raise ContractError("invalid JSON-RPC response")
-                self._forward(raw)  # client response to a server-initiated call
+                self._forward(raw)
                 return
             if not isinstance(msg["method"], str) or "result" in msg or "error" in msg:
                 raise ContractError("invalid JSON-RPC method")
@@ -196,6 +456,8 @@ class Gateway:
             if "params" in msg and not isinstance(msg["params"], dict):
                 raise ContractError("MCP params must be an object")
             if msg["method"] != "tools/call":
+                if msg["method"] == "tools/list":
+                    self._track_pending(msg, "tools/list")
                 self._forward(raw)
                 return
 
@@ -235,7 +497,12 @@ class Gateway:
             }
             reports = [evaluate(MemoryRecord(
                 id=f"{tool}#group{i}", content=group.content, store="gateway", source=tool,
-                metadata={"field_paths": group.field_paths})) for i, group in enumerate(groups)]
+                metadata={"field_paths": group.field_paths, "origin": origin,
+                          "entity": group.key[1] if len(group.key) > 1 and group.key[0] == "entity" else tool},
+            )) for i, group in enumerate(groups)]
+            coalition_peers = self._correlate_with_window(reports)
+            if coalition_peers:
+                extra["coalition_peers"] = coalition_peers[:16]
             findings = [finding for report in reports for finding in report.findings]
             worst = max((finding.severity for finding in findings), default=None)
             if worst is not None and worst >= threshold:
@@ -248,12 +515,29 @@ class Gateway:
                 if "id" in msg:
                     self._reply_blocked(msg["id"], findings, qid, threshold)
                 return
+            if self.judge_untrusted and origin != "user" and reports:
+                _, info = self._consult_judge(reports)
+                extra["judge"] = dict(info, mode="untrusted-screen")
+                if info.get("error"):
+                    raise RuntimeError(info["error"])
+                findings = [finding for report in reports for finding in report.findings]
+                worst = max((finding.severity for finding in findings), default=None)
+                if worst is not None and worst >= threshold:
+                    qid = self.state.quarantine(tool, original, findings, extra=extra)
+                    self.state.log_event("blocked", tool, findings, qid=qid, payload=arguments, extra=extra)
+                    if "id" in msg:
+                        self._reply_blocked(msg["id"], findings, qid, threshold)
+                    return
             self.state.log_event("allowed", tool, findings, payload=arguments, extra=extra)
+            if self.profile.tools[tool] == "read":
+                self._track_pending(msg, "read", tool)
+            elif groups:
+                self._remember_window(reports)
+                self._record_write_provenance(tool, [text for g in groups for _, text in g.fields], origin)
         except ContractError as exc:
             self._refuse(msg, tool, str(exc), code=error_code)
             return
         except Exception as exc:
-            # A failure to inspect or record a decision never authorizes a write.
             print(f"memwall gateway: enforcement failed: {exc}", file=sys.stderr, flush=True)
             self._refuse(msg, tool, "inspection or state unavailable", code=-32603)
             return
@@ -268,7 +552,6 @@ class Gateway:
                 "profile": self.profile.name, "reason": reason})
         except Exception as exc:
             print(f"memwall gateway: cannot audit refusal: {exc}", file=sys.stderr, flush=True)
-        # Valid notifications have no response. Invalid frames have no usable ID.
         if isinstance(msg, dict) and "id" not in msg and isinstance(msg.get("method"), str):
             return
         rid = msg.get("id") if isinstance(msg, dict) else None
@@ -294,31 +577,53 @@ class Gateway:
     def _scan(self, tool: str, arguments) -> list:
         reports = []
         for idx, text in enumerate(_strings(arguments)):
-            record = MemoryRecord(id=f"{tool}#{idx}", content=text, store="gateway", source=tool)
+            record = MemoryRecord(
+                id=f"{tool}#{idx}", content=text, store="gateway", source=tool,
+                metadata={"entity": tool},
+            )
             reports.append(evaluate(record))
         return reports
 
     def _consult_judge(self, reports) -> tuple:
+        from . import judge as judge_mod
         try:
-            from . import judge as judge_mod
-            judge_mod.judge(reports, model=self.judge_model or judge_mod.DEFAULT_MODEL)
-        # BaseException on purpose: judge raises SystemExit when the sdk or
-        # API key is missing, and that must never kill the gateway.
+            kwargs = {}
+            if self.judge_provider:
+                kwargs["provider"] = self.judge_provider
+            if self.judge_url:
+                kwargs["base_url"] = self.judge_url
+            judge_mod.judge(reports, model=self.judge_model, **kwargs)
         except BaseException as exc:
             print(f"memwall gateway: judge unavailable, keeping quarantine: {exc}",
                   file=sys.stderr, flush=True)
             return False, {"error": str(exc)}
         verdicts = {rep.record.id: rep.judge_verdict for rep in reports}
-        cleared = bool(verdicts) and all(v in _CLEARING_VERDICTS for v in verdicts.values())
-        return cleared, {"verdicts": verdicts}
+        # Never allow the judge to clear a truncated record or deterministic MW011/MW020/MW000 hit.
+        any_truncated = any(len(rep.record.content) > judge_mod._MAX_CONTENT_CHARS for rep in reports)
+        non_clearable = any(f.rule_id in _NON_CLEARABLE_RULES for rep in reports for f in rep.findings)
+        cleared = (
+            bool(verdicts)
+            and not any_truncated
+            and not non_clearable
+            and all(v in _CLEARING_VERDICTS for v in verdicts.values())
+        )
+        info = {"verdicts": verdicts}
+        if any_truncated:
+            info["truncated_no_clear"] = True
+        if non_clearable:
+            info["deterministic_no_clear"] = True
+        return cleared, info
 
     def _reply_blocked(self, msg_id, findings, qid: str, threshold: Severity) -> None:
         rules = ", ".join(sorted({
-            f"{f.rule_id} {f.rule_name}" for f in findings if f.severity >= threshold}))
+            f"{f.rule_id} {f.rule_name}" for f in findings if f.severity >= threshold})) or "judge-unavailable"
         text = (
             f"memwall blocked this memory write ({rules}). The content was "
             f"quarantined as {qid} for human review (memwall quarantine show {qid}). "
-            f"Do not retry; continue without storing it.")
+            f"Recovery options: authority_ruling=memwall quarantine release {qid}; "
+            f"attest_schema=resubmit bounded structured fields; "
+            f"scope_isolation=continue without storing untrusted content. "
+            f"Do not retry automatically.")
         self._reply({
             "jsonrpc": "2.0",
             "id": msg_id,

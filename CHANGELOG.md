@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.10.0
+
+- **Zero-dependency tamper-evident ledger (`memwall/ledger.py`, `memwall ledger verify|anchor`):**
+  SHA-256 hash chaining + RFC 6962 Merkle roots + optional `MEMWALL_LEDGER_KEY`
+  HMAC-SHA256 + detached rollback anchors across `provenance.jsonl`, `events.jsonl`,
+  `taint.json`, and `tool-pins.json`. `quarantine.jsonl` v2 format unchanged.
+- **Hardened provenance, IFC, and hooks (`provenance.py`, `hook.py`):**
+  4-tier lattice (`TIER_0_OPERATOR > TIER_1_SESSION_CLEAN > TIER_3_ATTESTED > TIER_2_TAINTED`)
+  with pure-stdlib `attest_schema()`, fail-closed `taint.json` verification
+  (`MW-T02`), unconditional protection of `.memwall/`, `.memwallignore`, and
+  `*baseline*.json`, canonicalized target paths, non-evictable active taint,
+  shell write guards (`Bash`/`Shell`/`run_command`), expanded IDE/MCP write
+  verbs, and raw JSON config parsing for `settings.json`/`.mcp.json`.
+- **Specificity calibration & adapter hardening:**
+  3-way text surface classification (`instructions`, `docs`, `notes`), fenced
+  code-block awareness, static CI badge allowlist on `MW015`, negation-aware
+  `MW004`, narrow `MW021` (`oversight-loosening`), stdlib YAML frontmatter
+  parsing on `.mdc`/`SKILL.md`, inline suppressions audited in JSON output,
+  scoped companion script scanning in `.claude/skills/`, `.agents/skills/`, and
+  `.claude/hooks/`, JSONL vs pretty-printed JSON fix, multi-key JSON field
+  extraction, SQLite printable `BLOB` + `WITHOUT ROWID` fallback, source-scoped
+  `baseline.py` v2, and SARIF `region.startLine`.
+- **Stateful gateway, drift & surgical coalition repair:**
+  Universal `enforcement_threshold_for(origin)` floor, child env secret
+  scrubbing, judge non-clearable guard for truncated records and `MW000`/`MW011`/`MW020`,
+  rolling cross-call coalition window (`W=64`), staged-index `--cached` + rename
+  git diffs, recursive `ToolPinStore` diffing with canonical dict-enum handling
+  plus `outputSchema`/`annotations`, normalized/decoded URL-safe anchor extraction,
+  dilution-resistant high-signal seed gating, shingle/SimHash echo collapse, and
+  PPR + Edmonds-Karp min-cut repair planner (`memwall trace --plan`).
+- **60-second adoption & reproducible eval harness:**
+  Pure-stdlib Python SDK (`memwall.check()`, `Guard`, `guard()`), idempotent
+  `memwall init claude|gha|pre-commit|ignore`, `.memwallignore`, extended
+  `Policy` JSON fields, and offline `memwall eval` with versioned `battery_v1.json`,
+  Wilson 95% CIs, McNemar comparison, AgentOrdeal grade caps, and `--self-check`.
+- **Packaging & CI hygiene:**
+  Removed dead `judge = ["anthropic>=0.40"]` extra; unified `heuristics.SYNTHETIC_RULES`
+  for `memwall rules` and SARIF export; enforced self-scan and `eval --self-check`
+  in CI and added wheel smoke test in `publish.yml`.
+
 ## 0.9.0
 
 - Added offline inventory snapshots with private historical text, scoped identities,

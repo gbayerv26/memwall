@@ -13,7 +13,7 @@ GitHub collision. Move before someone else names the category.
 ## 1. Final local check
 
 ```powershell
-cd "C:\Users\Gary\Desktop\claude\new app\memwall"
+cd "C:\path\to\memwall"
 python -m unittest discover -s tests -t . -v
 ```
 

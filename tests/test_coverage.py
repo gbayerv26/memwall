@@ -137,7 +137,21 @@ class CoverageTests(unittest.TestCase):
             connection.execute("CREATE TABLE second (note TEXT)")
             connection.execute("INSERT INTO second VALUES ('One note'), ('Another note')")
             connection.commit()
-        with mock.patch.object(adapters.sqlite_store, "MAX_RECORDS", 1):
+        real_connect = sqlite3.connect
+
+        class _FailFirstTable:
+            def __init__(self, con):
+                self._con = con
+            def execute(self, sql, *args, **kwargs):
+                if '"first"' in sql:
+                    raise sqlite3.OperationalError("simulated unreadable virtual table")
+                return self._con.execute(sql, *args, **kwargs)
+            def close(self):
+                self._con.close()
+
+        with mock.patch.object(adapters.sqlite_store, "MAX_RECORDS", 1), \
+             mock.patch.object(adapters.sqlite_store.sqlite3, "connect",
+                               side_effect=lambda *a, **kw: _FailFirstTable(real_connect(*a, **kw))):
             records, coverage = adapters.load_with_coverage(database)
         self.assertEqual([record.content for record in records], ["One note"])
         self.assertEqual(coverage.status, "partial")

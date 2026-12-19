@@ -11,3 +11,4 @@ memwall-report.*
 .reference-backend/
 .memwall/
 trial-demo/
+.licenses/

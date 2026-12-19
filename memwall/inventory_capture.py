@@ -19,9 +19,10 @@ REASONS = {
     "invalid_document", "directory_unreadable", "unsupported_item", "unsupported_document",
     "invalid_jsonl", "table_unreadable", "record_limit", "export_limited",
 }
-STORES = {"files", "mem0", "json", "mcp-memory", "sqlite", "langgraph"}
+STORES = {"files", "mem0", "json", "mcp-memory", "mcp-config", "agent-settings", "sqlite", "langgraph"}
 WEAK_BASIS = {"files": "block_location", "mem0": "array_position", "json": "array_position",
-              "sqlite": "sqlite_cell", "mcp-memory": "observation_location"}
+              "sqlite": "sqlite_cell", "mcp-memory": "observation_location",
+              "mcp-config": "server_entry", "agent-settings": "settings_entry"}
 
 
 def _require(condition, message):

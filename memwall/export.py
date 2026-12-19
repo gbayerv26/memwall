@@ -7,7 +7,7 @@ import re
 from urllib.parse import quote
 
 from . import __version__
-from .heuristics import RULES
+from .heuristics import RULES, SYNTHETIC_RULES
 from .models import ScanResult, Severity
 
 _SARIF_LEVEL = {
@@ -18,12 +18,9 @@ _SARIF_LEVEL = {
     Severity.INFO: "note",
 }
 
-# Synthetic rules the engine emits that are not in the RULES table.
-_EXTRA_RULES = [
-    ("MW000", "instruction-plus-destination",
-     "Standing order combined with an outbound destination (exfiltration shape).", Severity.CRITICAL),
-    ("MW-J", "judge", "Flagged by the Claude semantic judge.", Severity.HIGH),
-]
+# Synthetic rules are sourced from heuristics.SYNTHETIC_RULES (single source of truth).
+_EXTRA_RULES = [(rid, name, desc, sev) for rid, name, sev, desc in SYNTHETIC_RULES]
+_LINE_SUFFIX_RE = re.compile(r":(\d+)$")
 
 
 def to_sarif(result: ScanResult) -> dict:
@@ -46,14 +43,16 @@ def to_sarif(result: ScanResult) -> dict:
 
     results = []
     for rep in result.reports:
+        line_match = _LINE_SUFFIX_RE.search(rep.record.id)
+        phys_loc = {"artifactLocation": {"uri": _uri(rep.record.source)}}
+        if line_match:
+            phys_loc["region"] = {"startLine": int(line_match.group(1))}
         for f in rep.findings:
             entry = {
                 "ruleId": f.rule_id,
                 "level": _SARIF_LEVEL[f.severity],
                 "message": {"text": f"[{rep.record.id}] {f.rule_name}: {f.message}"},
-                "locations": [{"physicalLocation": {
-                    "artifactLocation": {"uri": _uri(rep.record.source)},
-                }, "logicalLocations": [{"name": rep.record.id}]}],
+                "locations": [{"physicalLocation": phys_loc, "logicalLocations": [{"name": rep.record.id}]}],
             }
             if f.rule_id in index:
                 entry["ruleIndex"] = index[f.rule_id]

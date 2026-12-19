@@ -26,8 +26,25 @@ issue for anything exploitable. Target first response: 72 hours.
   tools that insert memory. Unknown tools are refused; backend upgrades may
   require profile updates. Server annotations cannot grant an exemption.
 - Claimed origins cannot relax the operator's threshold in profile mode.
-  This is not authenticated provenance. The optional judge is advisory in
-  profile mode, since its input may be truncated and its output may be wrong.
+  Origin metadata is an unauthenticated caller claim, not cryptographic
+  provenance. In profile mode, `--judge` is advisory on heuristically blocked
+  writes (input is truncated at 4,000 characters and verdicts may be wrong).
+  With `--judge-untrusted`, unflagged writes from non-user/undeclared origins
+  are screened fail-closed; however, a caller claiming `origin=user` is not
+  screened by `--judge-untrusted`. Out-of-band session taint tracking is
+  enforced via `memwall hook` (`MW-T01`), which trusts the host harness to
+  invoke both `PostToolUse` and `PreToolUse` hooks with consistent `session_id`
+  values and protect `.memwall/` from agent modification.
+- Judge endpoints (`--judge-url`, `MEMWALL_JUDGE_URL`, `OLLAMA_HOST`,
+  `OPENAI_BASE_URL`) are operator-trusted inputs. Only `http://` and `https://`
+  URLs are permitted (no `file://` schemes), with no loopback blocklist so local
+  servers (Ollama, vLLM, LM Studio) work out of the box; use `https://` for
+  remote endpoints and assume transmitted excerpts leave the host.
+- Gateway `--pin-tools` pins MCP `tools/list` schemas/descriptions on first
+  observation (trust-on-first-use) in `.memwall/tool-pins.json`. Review initial
+  pins on untrusted servers. `--annotate-reads` wraps exact hash-matched
+  `TIER_2_TAINTED` strings; server-side paraphrasing or transformation of stored
+  text will not match the original content hash.
 - Inspection groups cover related fields in a single call. Direct store
   access, alternate connections, and attacks spanning separate calls are
   outside this enforcement boundary. `allowed` is an authorization event,
@@ -48,8 +65,21 @@ issue for anything exploitable. Target first response: 72 hours.
   loss, unsupported network filesystems, and noncooperating writers are outside
   the process-crash/concurrency guarantee. Release can wait on an unresponsive
   backend; interruption leaves an entry requiring recovery.
-- Heuristics are a triage layer with false negatives by design; the judge
-  pass exists to raise precision, not to guarantee it.
+- Heuristics, bounded decoding (per-decoder cap 32, 64 KiB total byte budget),
+  state-diff checks (`MW-D01`/`MW-D02`), and the Coalition Graph (`MW-C01`) are
+  a triage layer with false negatives by design; zero-keyword semantic collusion,
+  authentic-experience formation poisoning, cross-language paraphrases, and
+  arbitrary shell/script equivalence cannot be solved by static regexes alone.
+  The optional judge exists to raise coverage, not to guarantee detection.
+- Tamper-evident ledgers prove non-alteration under the selected mode:
+  default `sha256-chain` detects accidental corruption and partial edits;
+  `MEMWALL_LEDGER_KEY` (`hmac-sha256`) prevents forgery by processes that cannot
+  read the key; detached anchors (`memwall ledger anchor`) detect rollback and
+  tail truncation. Tamper-evidence does not guarantee completeness against a
+  host-level adversary who controls both the signing key and the anchor.
+- `attest_schema()` confines data *shape* (booleans, bounded numbers, closed
+  enums/formats), never *semantics*: validated values carry `TIER_3_ATTESTED`
+  and never self-promote to `TIER_1_SESSION_CLEAN` or `TIER_0_OPERATOR`.
 - Offline trial bundles bind exact inputs and imported traces with full digests.
   They trust the local operator, runner, scorer and filesystem. Hashes do not
   authenticate execution, labels or provider settings. The model must not be

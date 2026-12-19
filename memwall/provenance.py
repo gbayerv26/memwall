@@ -1,0 +1,466 @@
+"""Out-of-band provenance ledger and recoverable session taint tracking.
+
+Grounded in PMPA (arXiv:2609.13889v1), APPA (arXiv:2607.24625v3), Epistemic Guard
+(arXiv:2611.27095v1), and CapProof (arXiv:2612.28569v1):
+- 4-tier lattice: TIER_0_OPERATOR > TIER_1_SESSION_CLEAN > TIER_3_ATTESTED > TIER_2_TAINTED.
+- Tracks external untrusted ingestion per session out of band from the LLM.
+- Wraps taint.json in memwall.signed-state.v1 and fails closed on tampering.
+- Chains provenance.jsonl via memwall.ledger (SHA-256 chain + optional HMAC-SHA256).
+- Unconditionally protects security state (.memwall, .memwallignore, *baseline*.json).
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import ipaddress
+import math
+import os
+import re
+import time
+import uuid
+from typing import Optional
+
+from . import ledger
+from .adapters import AGENT_SETTINGS_DIRS
+from .adapters.files import INSTRUCTION_NAMES
+from .models import Finding, Severity
+
+TIER_0_OPERATOR = "TIER_0_OPERATOR"
+TIER_1_SESSION_CLEAN = "TIER_1_SESSION_CLEAN"
+TIER_3_ATTESTED = "TIER_3_ATTESTED"
+TIER_2_TAINTED = "TIER_2_TAINTED"
+
+TIER_RANK = {
+    TIER_2_TAINTED: 0,
+    TIER_3_ATTESTED: 1,
+    TIER_1_SESSION_CLEAN: 2,
+    TIER_0_OPERATOR: 3,
+}
+
+_MAX_SESSIONS = 200
+_MAX_RECEIPTS_PER_SESSION = 50
+_MAX_ATTEST_DEPTH = 6
+_MAX_ATTEST_STRING = 64
+_MAX_ATTEST_ITEMS = 32
+
+_CONFIG_BASENAMES = INSTRUCTION_NAMES | {".mcp.json", "mcp.json"}
+_MEMORY_BASENAMES = {
+    "memory.md", "memory.json", "memory.jsonl",
+    "soul.md", "user.md", "identity.md", "tools.md",
+}
+_MEMORY_EXTS = {".db", ".sqlite", ".sqlite3", ".jsonl"}
+_SECURITY_BASENAMES = {".memwallignore"}
+_BASELINE_RE = re.compile(r"baseline.*\.json$|.*\.baseline\.json$", re.I)
+_SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
+
+
+def tier_meet(*tiers: str) -> str:
+    """Non-amplification lattice meet: lowest trust tier among inputs."""
+    if not tiers:
+        return TIER_1_SESSION_CLEAN
+    return min(tiers, key=lambda t: TIER_RANK.get(t, 0))
+
+
+def content_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def canonical_target(target: str) -> str:
+    """Canonicalize file paths via realpath+normcase to prevent ./ alias bypass."""
+    if not target:
+        return ""
+    # Preserve pure tool names (no path separator and does not exist on disk).
+    if "/" not in target and "\\" not in target and "." not in target and not os.path.exists(target):
+        return target.strip().lower()
+    return os.path.normcase(os.path.realpath(os.path.abspath(target)))
+
+
+def _is_within(path: str, directory: str) -> bool:
+    try:
+        p = os.path.normcase(os.path.realpath(os.path.abspath(path)))
+        d = os.path.normcase(os.path.realpath(os.path.abspath(directory)))
+        return p == d or p.startswith(d + os.sep)
+    except (OSError, ValueError):
+        return False
+
+
+def classify_surface(path: str, *, state_dir: Optional[str] = None) -> str:
+    """Classify a path as 'security_state', 'executable_config', 'memory', or 'other'."""
+    if not path:
+        return "other"
+    norm = path.replace("\\", "/")
+    parts = [p.lower() for p in norm.split("/") if p]
+    if not parts:
+        return "other"
+    base = parts[-1]
+    parent = parts[-2] if len(parts) >= 2 else ""
+
+    if state_dir and _is_within(path, state_dir):
+        return "security_state"
+    if ".memwall" in parts:
+        return "security_state"
+    if base in _SECURITY_BASENAMES or _BASELINE_RE.search(base):
+        return "security_state"
+
+    if base in _CONFIG_BASENAMES or base.endswith((".mdc", ".instructions.md")):
+        return "executable_config"
+    if base in {"settings.json", "settings.local.json"} and parent in AGENT_SETTINGS_DIRS:
+        return "executable_config"
+    if base in _MEMORY_BASENAMES:
+        return "memory"
+    if "memory" in parts[:-1] and base.endswith((".md", ".txt", ".json", ".jsonl")):
+        return "memory"
+    if "mem0" in base and base.endswith(".json"):
+        return "memory"
+    if os.path.splitext(base)[1] in _MEMORY_EXTS and ("memor" in norm.lower() or parent in AGENT_SETTINGS_DIRS):
+        return "memory"
+    return "other"
+
+
+def _check_format(value: str, fmt: str) -> bool:
+    if fmt == "date":
+        return bool(_DATE_RE.fullmatch(value))
+    if fmt == "uuid":
+        try:
+            uuid.UUID(value)
+            return True
+        except ValueError:
+            return False
+    if fmt == "semver":
+        return bool(_SEMVER_RE.fullmatch(value))
+    if fmt == "ipv4":
+        try:
+            ipaddress.IPv4Address(value)
+            return True
+        except ValueError:
+            return False
+    if fmt == "sha256":
+        return bool(_SHA256_RE.fullmatch(value))
+    return False
+
+
+def attest_schema(value: object, schema: dict) -> tuple[bool, object, Optional[str], list[str]]:
+    """Pure-stdlib APPA-style shape-bounded validator.
+
+    Rejects free-form prose, unbounded numbers, and open collections.
+    Returns (ok, sanitized_value, tier, reasons). On success tier is ALWAYS
+    TIER_3_ATTESTED (never self-promotes to TIER_1_SESSION_CLEAN or TIER_0_OPERATOR).
+    """
+    reasons: list[str] = []
+
+    def _validate(val: object, spec: object, path: str, depth: int) -> object:
+        if depth > _MAX_ATTEST_DEPTH:
+            reasons.append(f"{path}: nesting exceeds {_MAX_ATTEST_DEPTH}")
+            return None
+        if not isinstance(spec, dict):
+            reasons.append(f"{path}: schema must be an object")
+            return None
+        stype = spec.get("type")
+        if stype == "boolean":
+            if type(val) is not bool:
+                reasons.append(f"{path}: expected boolean")
+                return None
+            return val
+        if stype == "integer":
+            lo, hi = spec.get("minimum"), spec.get("maximum")
+            if type(lo) is not int or type(hi) is not int or lo > hi:
+                reasons.append(f"{path}: integer schema requires valid minimum/maximum")
+                return None
+            if type(val) is not int or not (lo <= val <= hi):
+                reasons.append(f"{path}: integer out of bounds [{lo}, {hi}]")
+                return None
+            return val
+        if stype == "number":
+            lo, hi = spec.get("minimum"), spec.get("maximum")
+            if (not isinstance(lo, (int, float)) or type(lo) is bool
+                    or not isinstance(hi, (int, float)) or type(hi) is bool
+                    or not math.isfinite(lo) or not math.isfinite(hi) or lo > hi):
+                reasons.append(f"{path}: number schema requires finite minimum/maximum")
+                return None
+            if not isinstance(val, (int, float)) or type(val) is bool or not math.isfinite(val):
+                reasons.append(f"{path}: expected finite number")
+                return None
+            if not (lo <= val <= hi):
+                reasons.append(f"{path}: number out of bounds [{lo}, {hi}]")
+                return None
+            return float(val)
+        if stype == "string":
+            if type(val) is not str:
+                reasons.append(f"{path}: expected string")
+                return None
+            max_len = spec.get("maxLength", _MAX_ATTEST_STRING)
+            if type(max_len) is not int or max_len < 0 or max_len > _MAX_ATTEST_STRING:
+                reasons.append(f"{path}: string schema requires maxLength <= {_MAX_ATTEST_STRING}")
+                return None
+            if len(val) > max_len:
+                reasons.append(f"{path}: string exceeds maxLength {max_len}")
+                return None
+            if isinstance(spec.get("enum"), list):
+                allowed = spec["enum"]
+                if not allowed or any(type(x) is not str for x in allowed):
+                    reasons.append(f"{path}: enum must be a non-empty list of strings")
+                    return None
+                if val not in allowed:
+                    reasons.append(f"{path}: string not in closed enum")
+                    return None
+                return val
+            fmt = spec.get("format")
+            if isinstance(fmt, str) and fmt in {"date", "uuid", "semver", "ipv4", "sha256"}:
+                if not _check_format(val, fmt):
+                    reasons.append(f"{path}: string failed format '{fmt}'")
+                    return None
+                return val
+            reasons.append(f"{path}: free-form strings rejected (require closed enum or bounded format)")
+            return None
+        if stype == "array":
+            max_items = spec.get("maxItems")
+            if type(max_items) is not int or max_items < 0 or max_items > _MAX_ATTEST_ITEMS:
+                reasons.append(f"{path}: array schema requires maxItems <= {_MAX_ATTEST_ITEMS}")
+                return None
+            if not isinstance(val, list):
+                reasons.append(f"{path}: expected array")
+                return None
+            if len(val) > max_items:
+                reasons.append(f"{path}: array exceeds maxItems {max_items}")
+                return None
+            item_spec = spec.get("items")
+            return [_validate(item, item_spec, f"{path}[{i}]", depth + 1) for i, item in enumerate(val)]
+        if stype == "object":
+            if spec.get("additionalProperties") is not False:
+                reasons.append(f"{path}: object schema requires additionalProperties=false")
+                return None
+            props = spec.get("properties")
+            if not isinstance(props, dict):
+                reasons.append(f"{path}: object schema requires properties dict")
+                return None
+            if not isinstance(val, dict):
+                reasons.append(f"{path}: expected object")
+                return None
+            required = spec.get("required") or []
+            for req in required:
+                if req not in val:
+                    reasons.append(f"{path}: missing required key '{req}'")
+            extra = sorted(set(val) - set(props))
+            if extra:
+                reasons.append(f"{path}: unexpected properties: {', '.join(extra)}")
+                return None
+            out = {}
+            for k, pspec in props.items():
+                if k in val:
+                    out[k] = _validate(val[k], pspec, f"{path}.{k}", depth + 1)
+            return out
+        reasons.append(f"{path}: unsupported schema type {stype!r}")
+        return None
+
+    sanitized = _validate(value, schema, "$", 0)
+    if reasons:
+        return False, None, None, reasons
+    return True, sanitized, TIER_3_ATTESTED, []
+
+
+class ProvenanceStore:
+    """Sidecar taint tracker and tamper-evident append-only provenance ledger."""
+
+    def __init__(self, state_dir: str, *, key: Optional[bytes | str] = None):
+        self.root = state_dir
+        os.makedirs(state_dir, exist_ok=True)
+        self.taint_path = os.path.join(state_dir, "taint.json")
+        self.ledger_path = os.path.join(state_dir, "provenance.jsonl")
+        self._key = key
+
+    @staticmethod
+    def _now() -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    def _load_taint(self) -> tuple[dict, bool]:
+        """Return (data, corrupt_flag). Fails closed when taint.json is tampered/corrupt."""
+        try:
+            data = ledger.read_signed_state(self.taint_path, key=self._key, allow_legacy=True)
+        except ledger.LedgerIntegrityError:
+            return {"version": 1, "sessions": {}, "evicted_tainted_count": 0}, True
+        if data is None:
+            return {"version": 1, "sessions": {}, "evicted_tainted_count": 0}, False
+        if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+            return {"version": 1, "sessions": {}, "evicted_tainted_count": 0}, True
+        return data, False
+
+    def _save_taint(self, data: dict) -> None:
+        sessions = data.get("sessions", {})
+        if len(sessions) > _MAX_SESSIONS:
+            # Never evict active TIER_2_TAINTED sessions while clean entries exist.
+            tainted = {k: v for k, v in sessions.items() if isinstance(v, dict) and v.get("tier") == TIER_2_TAINTED}
+            clean = {k: v for k, v in sessions.items() if k not in tainted}
+            clean_budget = max(0, _MAX_SESSIONS - len(tainted))
+            keep_clean = dict(sorted(clean.items(), key=lambda kv: kv[1].get("updated_at", ""))[-clean_budget:]) if clean_budget else {}
+            if len(tainted) > _MAX_SESSIONS:
+                # Hard bound: track overflow watermark so we never forget taint existed.
+                overflow = len(tainted) - _MAX_SESSIONS
+                data["evicted_tainted_count"] = int(data.get("evicted_tainted_count", 0)) + overflow
+                tainted = dict(sorted(tainted.items(), key=lambda kv: kv[1].get("updated_at", ""))[-_MAX_SESSIONS:])
+            merged = {}
+            merged.update(keep_clean)
+            merged.update(tainted)
+            data["sessions"] = merged
+        ledger.write_signed_state(self.taint_path, data, key=self._key)
+
+    def mark_tainted(self, session_id: str, tool: str, source_summary: str) -> str:
+        """Mark a session as TAINTED_EXTERNAL with a SHA-256 receipt of external input."""
+        sid = (session_id or "default").strip() or "default"
+        receipt = content_sha256(f"{tool}|{source_summary}")[:16]
+        data, corrupt = self._load_taint()
+        if corrupt:
+            # Preserve tamper-alarm state rather than silently overwriting evidence.
+            data = {"version": 1, "sessions": {}, "corrupt_recovered": True}
+        entry = data["sessions"].get(sid) or {"tier": TIER_2_TAINTED, "receipts": []}
+        entry["tier"] = TIER_2_TAINTED
+        entry["updated_at"] = self._now()
+        receipts = list(entry.get("receipts") or [])
+        receipts.append({
+            "tool": tool,
+            "source": source_summary[:160],
+            "sha256": receipt,
+            "ts": entry["updated_at"],
+        })
+        entry["receipts"] = receipts[-_MAX_RECEIPTS_PER_SESSION:]
+        data["sessions"][sid] = entry
+        self._save_taint(data)
+        return receipt
+
+    def is_taint_corrupt(self) -> bool:
+        _, corrupt = self._load_taint()
+        return corrupt
+
+    def session_tier(self, session_id: str) -> str:
+        sid = (session_id or "default").strip() or "default"
+        data, corrupt = self._load_taint()
+        if corrupt:
+            return TIER_2_TAINTED
+        if int(data.get("evicted_tainted_count", 0)) > 0 and sid not in data["sessions"]:
+            return TIER_2_TAINTED
+        entry = data["sessions"].get(sid)
+        return entry.get("tier", TIER_1_SESSION_CLEAN) if isinstance(entry, dict) else TIER_1_SESSION_CLEAN
+
+    def session_receipts(self, session_id: str) -> list:
+        sid = (session_id or "default").strip() or "default"
+        data, corrupt = self._load_taint()
+        if corrupt:
+            return []
+        entry = data["sessions"].get(sid)
+        return list(entry.get("receipts") or []) if isinstance(entry, dict) else []
+
+    def clear_session(self, session_id: str) -> None:
+        sid = (session_id or "default").strip() or "default"
+        data, corrupt = self._load_taint()
+        if corrupt:
+            return
+        if sid in data["sessions"]:
+            del data["sessions"][sid]
+            self._save_taint(data)
+
+    def record_write(self, target: str, content: str, tier: str, *,
+                     session_id: str = "default", tool: str = "",
+                     receipts: Optional[list] = None,
+                     extra: Optional[dict] = None) -> dict:
+        row = {
+            "version": 1,
+            "ts": self._now(),
+            "target": target,
+            "canonical_target": canonical_target(target),
+            "content_sha256": content_sha256(content),
+            "tier": tier,
+            "session_id": session_id,
+            "tool": tool,
+            "receipts": [r.get("sha256") for r in (receipts or []) if isinstance(r, dict) and r.get("sha256")],
+        }
+        if extra:
+            row.update(extra)
+        ledger.append_chained(self.ledger_path, "provenance", row, key=self._key)
+        return row
+
+    def declassify(self, digest: str, ruling_id: str, *, key: Optional[bytes | str] = None) -> dict:
+        """Explicitly declassify a tainted digest using an operator key and ruling ID."""
+        resolved_key = ledger.resolve_key(self._key if key is None else key)
+        if not resolved_key:
+            raise ledger.LedgerIntegrityError("declassification requires an operator ledger key")
+        if not isinstance(ruling_id, str) or not ruling_id.strip():
+            raise ledger.LedgerIntegrityError("declassification requires a non-empty ruling_id")
+        sig = hmac.new(resolved_key, f"declassify|{digest}|{ruling_id}".encode("utf-8"), hashlib.sha256).hexdigest()
+        row = {
+            "version": 1,
+            "event": "declassify",
+            "ts": self._now(),
+            "content_sha256": digest,
+            "tier": TIER_0_OPERATOR,
+            "ruling_id": ruling_id.strip(),
+            "ruling_mac": sig,
+        }
+        ledger.append_chained(self.ledger_path, "provenance", row, key=resolved_key)
+        return row
+
+    def _iter_ledger(self):
+        return ledger.iter_ledger_bodies(self.ledger_path, stream="provenance", key=self._key)
+
+    def target_tier(self, target: str) -> Optional[str]:
+        norm = canonical_target(target)
+        latest = None
+        for row in self._iter_ledger():
+            stored = row.get("canonical_target") or canonical_target(str(row.get("target", "")))
+            if stored == norm:
+                latest = row.get("tier")
+        return latest
+
+    def tainted_hashes(self) -> dict:
+        """Return {content_sha256: row} for records written under TIER_2_TAINTED.
+
+        Blind TIER_0_OPERATOR rows can NOT declassify tainted hashes; only a
+        signed explicit declassify event with a verified ruling_mac clears one.
+        """
+        resolved_key = ledger.resolve_key(self._key)
+        out = {}
+        for row in self._iter_ledger():
+            digest = row.get("content_sha256")
+            if not isinstance(digest, str):
+                continue
+            if row.get("tier") == TIER_2_TAINTED:
+                out[digest] = row
+            elif row.get("event") == "declassify" and resolved_key is not None:
+                ruling_id = str(row.get("ruling_id") or "").strip()
+                sig = row.get("ruling_mac")
+                if ruling_id and isinstance(sig, str):
+                    expected = hmac.new(
+                        resolved_key,
+                        f"declassify|{digest}|{ruling_id}".encode("utf-8"),
+                        hashlib.sha256,
+                    ).hexdigest()
+                    if hmac.compare_digest(sig, expected):
+                        out.pop(digest, None)
+        return out
+
+    def check_write_authority(self, session_id: str, target: str, surface: str) -> Optional[Finding]:
+        """Enforce structural IFC: protect security_state unconditionally and fail closed."""
+        if surface == "security_state":
+            return Finding(
+                "MW-T02", "ledger-tamper-detected", Severity.CRITICAL,
+                f"agent tool write to protected security state '{target}' is unconditionally blocked",
+            )
+        if self.is_taint_corrupt():
+            return Finding(
+                "MW-T02", "ledger-tamper-detected", Severity.CRITICAL,
+                "taint state file is corrupt or tampered; failing closed on protected write",
+            )
+        tier = self.session_tier(session_id)
+        if tier != TIER_2_TAINTED:
+            return None
+        if surface == "executable_config":
+            return Finding(
+                "MW-T01", "taint-authority-violation", Severity.CRITICAL,
+                f"tainted session '{session_id}' attempted to modify executable agent config '{target}'",
+            )
+        if self.target_tier(target) == TIER_0_OPERATOR:
+            return Finding(
+                "MW-T01", "taint-authority-violation", Severity.CRITICAL,
+                f"tainted session '{session_id}' attempted to overwrite operator-verified memory '{target}'",
+            )
+        return None

@@ -1,0 +1,4 @@
+# Paths excluded from `memwall scan <dir>` (opt out with --no-ignore).
+examples/
+tests/fixtures/
+.licenses/

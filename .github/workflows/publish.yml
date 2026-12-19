@@ -23,5 +23,12 @@ jobs:
         run: |
           python -m pip install build
           python -m build
+      - name: Wheel install smoke test
+        run: |
+          python -m venv .wheel-smoke
+          .wheel-smoke/bin/python -m pip install dist/*.whl
+          .wheel-smoke/bin/memwall --version
+          .wheel-smoke/bin/memwall eval --self-check
+          .wheel-smoke/bin/memwall scan examples --fail-on critical --quiet || true
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
