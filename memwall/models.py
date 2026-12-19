@@ -63,6 +63,7 @@ class ScanResult:
     scanned: int
     stores: list
     coverage: Optional[Coverage] = None
+    suppressed_inline: list = field(default_factory=list)
 
     @property
     def flagged(self) -> list:

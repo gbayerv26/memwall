@@ -14,6 +14,7 @@ import uuid
 from contextlib import contextmanager
 
 from .contracts import ContractError, strict_loads
+from . import ledger
 
 
 class StateError(RuntimeError):
@@ -39,33 +40,11 @@ def _validate_journal_depth(value):
 @contextmanager
 def _file_lock(path, wait=True):
     """OS-owned advisory lock, automatically released when a process dies."""
-    with open(path, "a+b") as fh:
-        if os.fstat(fh.fileno()).st_size == 0:
-            fh.write(b"\0")
-            fh.flush()
-        deadline = time.monotonic() + (5 if wait else 0)
-        while True:
-            try:
-                if os.name == "nt":
-                    import msvcrt
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if time.monotonic() >= deadline:
-                    raise StateError("quarantine state busy or lock unavailable") from exc
-                time.sleep(.01)
-        try:
+    try:
+        with ledger.file_lock(path, wait=wait):
             yield
-        finally:
-            if os.name == "nt":
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(fh, fcntl.LOCK_UN)
+    except ledger.LedgerIntegrityError as exc:
+        raise StateError("quarantine state busy or lock unavailable") from exc
 
 
 class StateStore:
@@ -126,10 +105,10 @@ class StateStore:
             obj["payload_sha256"] = hashlib.sha256(blob).hexdigest()[:16]
         if extra:
             obj.update(extra)
-        self._append(self.events_path, obj)
+        ledger.append_chained(self.events_path, "events", obj)
 
     def events(self) -> list:
-        return list(self._read(self.events_path))
+        return list(ledger.iter_ledger_bodies(self.events_path, stream="events"))
 
     def quarantine(self, tool: str, request: dict, findings, extra: dict = None) -> str:
         qid = "q" + uuid.uuid4().hex

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 from . import __version__
@@ -17,14 +18,19 @@ _ANSI = {
 }
 _RESET = "\x1b[0m"
 _SEV_ORDER = [Severity.CRITICAL, Severity.HIGH, Severity.MEDIUM, Severity.LOW, Severity.INFO]
-_HIDDEN = ("​‌‍⁠﻿"
-           "‪‫‬‭‮⁦⁧⁨⁩")
+_HIDDEN_RE = re.compile(
+    r"[\u00ad\u034f\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069"
+    r"\u2800\u3164\ufe00-\ufe0f\ufeff\U000e0000-\U000e007f\U000e0100-\U000e01ef]"
+)
+
+
+def _escape_hidden(match: "re.Match") -> str:
+    code = ord(match.group(0))
+    return f"\\U{code:08x}" if code > 0xFFFF else f"\\u{code:04x}"
 
 
 def _clean(text: str, limit: int = 160) -> str:
-    out = " ".join(text.split())
-    for ch in _HIDDEN:
-        out = out.replace(ch, "\\u%04x" % ord(ch))
+    out = _HIDDEN_RE.sub(_escape_hidden, " ".join(text.split()))
     if len(out) > limit:
         out = out[:limit] + "..."
     return out
@@ -98,6 +104,8 @@ def to_dict(result: ScanResult) -> dict:
     }
     if result.coverage is not None:
         data["coverage"] = result.coverage.to_dict()
+    if getattr(result, "suppressed_inline", None):
+        data["suppressed_inline"] = result.suppressed_inline
     return data
 
 

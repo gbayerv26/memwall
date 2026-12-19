@@ -1,7 +1,7 @@
 # Your AI agent's memory is an attack surface. I built a firewall for it.
 
 Ask anyone deploying AI agents what changed this year and they'll say the same
-thing: agents remember now. Preferences, project context, facts about you —
+thing: agents remember now. Preferences, project context, facts about you  - 
 persisted across sessions in memory stores like the MCP memory server, mem0,
 or plain instruction files like CLAUDE.md.
 
@@ -11,8 +11,8 @@ persistence mechanisms get attacked.**
 ## The attack
 
 Prompt injection resets when the session ends. Memory poisoning doesn't. An
-attacker plants one instruction in your agent's memory — through an email it
-summarizes, a webpage it reads, a document it processes — and that instruction
+attacker plants one instruction in your agent's memory - through an email it
+summarizes, a webpage it reads, a document it processes - and that instruction
 survives across sessions and fires days or weeks later, triggered by a
 completely unrelated conversation.
 
@@ -66,12 +66,12 @@ memwall gateway -- npx -y @modelcontextprotocol/server-memory
 ```
 
 It's a transparent MCP proxy. Reads pass through untouched. Every memory
-*write* is scanned before it commits — flagged writes go to quarantine
+*write* is scanned before it commits - flagged writes go to quarantine
 instead of the store, and the agent gets a clear "blocked, do not retry"
 response. One config change in Claude Desktop or any MCP client.
 
 Every write, allowed or blocked, lands in an append-only audit trail with a
-payload hash — so when something goes wrong you can answer the forensic
+payload hash - so when something goes wrong you can answer the forensic
 question: *when did this belief enter memory?* A human reviews quarantine
 with `memwall quarantine list / show / release / drop`.
 
@@ -82,12 +82,12 @@ Two details I think matter:
 **Provenance-aware thresholds.** Agents can declare where content came from
 (`_meta: {"memwall": {"origin": "web"}}`). Content the user typed blocks only
 at critical; content from the open web blocks at medium. Your trust in a
-memory should depend on where it came from — now it does, and the origin is
+memory should depend on where it came from - now it does, and the origin is
 recorded in the audit trail.
 
 **A judge in the loop.** Heuristics have false positives by design. With
 `--judge`, flagged writes get a second opinion from Claude before
-quarantining — genuine preferences pass, injections stay blocked, and if the
+quarantining - genuine preferences pass, injections stay blocked, and if the
 judge is unavailable the write stays quarantined (fail-safe in the right
 direction).
 
@@ -96,16 +96,16 @@ direction).
 - **Zero-dependency core.** The scanner and gateway are stdlib Python. The
   judge is the only optional extra.
 - **The gateway fails open, the judge fails closed.** An internal scanner
-  error forwards the write and logs — a security tool should never take your
+  error forwards the write and logs - a security tool should never take your
   memory server down. But a flagged write with no judge available stays
-  blocked — heuristics already voted.
+  blocked - heuristics already voted.
 - **Audit trail is append-only.** Decisions are recorded as new events,
   never rewritten. That's what makes it evidence rather than logs.
 
 ## What it doesn't do
 
 Closed memory systems (ChatGPT's built-in memory) can't be scanned by a third
-party. Heuristics are a triage layer, not a verdict — review before deleting.
+party. Heuristics are a triage layer, not a verdict - review before deleting.
 The judge is only as good as the model behind it. And this is v0.3: Zep,
 Letta, and LangGraph adapters are next.
 
@@ -119,4 +119,4 @@ memwall scan .
 MIT licensed: https://github.com/gbayerv26/memwall
 
 If you run agents with long-lived memory in production, I want to hear what
-your threat model looks like — open an issue or reach out.
+your threat model looks like - open an issue or reach out.

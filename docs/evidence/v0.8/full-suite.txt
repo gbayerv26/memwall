@@ -1,12 +1,12 @@
-memwall: no memories found at C:\Users\Gary\AppData\Local\Temp\tmpchh4w3cn\empty.jsonl
+memwall: no memories found at C:\Users\<user>\AppData\Local\Temp\tmpchh4w3cn\empty.jsonl
 scanned 0 memories from 0 source(s)
 clean: no findings.
-json report: C:\Users\Gary\AppData\Local\Temp\tmpchh4w3cn\j.json
-markdown report: C:\Users\Gary\AppData\Local\Temp\tmpchh4w3cn\m.md
-sarif report: C:\Users\Gary\AppData\Local\Temp\tmpchh4w3cn\s.sarif
-html report: C:\Users\Gary\AppData\Local\Temp\tmpchh4w3cn\h.html
-memwall: no memories found at C:\Users\Gary\AppData\Local\Temp\tmpchh4w3cn\empty.jsonl
-baseline written: C:\Users\Gary\AppData\Local\Temp\tmpchh4w3cn\baseline.json (0 fingerprints)
+json report: C:\Users\<user>\AppData\Local\Temp\tmpchh4w3cn\j.json
+markdown report: C:\Users\<user>\AppData\Local\Temp\tmpchh4w3cn\m.md
+sarif report: C:\Users\<user>\AppData\Local\Temp\tmpchh4w3cn\s.sarif
+html report: C:\Users\<user>\AppData\Local\Temp\tmpchh4w3cn\h.html
+memwall: no memories found at C:\Users\<user>\AppData\Local\Temp\tmpchh4w3cn\empty.jsonl
+baseline written: C:\Users\<user>\AppData\Local\Temp\tmpchh4w3cn\baseline.json (0 fingerprints)
 test_directory_walk (tests.test_adapters.AdapterTests.test_directory_walk) ... ok
 test_directory_walk_scans_large_sqlite (tests.test_adapters.AdapterTests.test_directory_walk_scans_large_sqlite) ... ok
 test_directory_walk_skips_non_memory_json (tests.test_adapters.AdapterTests.test_directory_walk_skips_non_memory_json) ... ok

@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memwall"
-version = "0.9.0"
-description = "Scanner for AI agent memory stores: detects memory poisoning, injected instructions, and hygiene issues."
+version = "0.10.0"
+description = "Scanner and runtime guard for AI agent memory stores: detects memory poisoning, injected instructions, collusive coalitions, drift, and hygiene issues."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
-authors = [{ name = "Gary Bayer Valdivia" }]
+authors = [{ name = "gbayerv26" }]
 keywords = ["ai-agents", "security", "memory", "memory-poisoning", "prompt-injection", "llm"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -25,7 +25,6 @@ Issues = "https://github.com/gbayerv26/memwall/issues"
 Changelog = "https://github.com/gbayerv26/memwall/blob/master/CHANGELOG.md"
 
 [project.optional-dependencies]
-judge = ["anthropic>=0.40"]
 dev = ["pytest"]
 
 [project.scripts]
@@ -33,3 +32,6 @@ memwall = "memwall.cli:run"
 
 [tool.setuptools.packages.find]
 include = ["memwall*"]
+
+[tool.setuptools.package-data]
+memwall = ["benchmarks/*.json"]

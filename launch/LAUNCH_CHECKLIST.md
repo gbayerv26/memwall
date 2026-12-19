@@ -13,13 +13,13 @@ GitHub collision. Move before someone else names the category.
 ## 1. Final local check
 
 ```powershell
-cd "C:\Users\Gary\Desktop\claude\new app\memwall"
+cd "C:\path\to\memwall"
 python -m unittest discover -s tests -t . -v
 ```
 
 Expect: 30 tests, OK.
 
-## 2. Placeholders and project URLs — DONE
+## 2. Placeholders and project URLs - DONE
 
 All placeholders use `gbayerv26` (README badges and clone URLs, CONTRIBUTING.md,
 and launch copy), and `[project.urls]` is configured in pyproject.toml.
@@ -34,7 +34,7 @@ git commit -m "memwall v0.4.0: scanner + MCP quarantine gateway for agent memory
 git tag v0.4.0
 ```
 
-Optional: delete or keep this `launch/` folder in the public repo — your call.
+Optional: delete or keep this `launch/` folder in the public repo - your call.
 
 ## 4. Create the GitHub repo and push
 
@@ -45,7 +45,7 @@ gh repo create memwall --public --source . --push
 (or create it in the web UI, then `git remote add origin ... ; git push -u origin master --tags`)
 
 Repo settings:
-- Description: `Antivirus for AI agent memory — scanner + MCP firewall for memory poisoning (OWASP ASI06)`
+- Description: `Antivirus for AI agent memory - scanner + MCP firewall for memory poisoning (OWASP ASI06)`
 - Topics: `ai-agents`, `security`, `mcp`, `memory-poisoning`, `prompt-injection`,
   `llm-security`, `model-context-protocol`, `claude`
 
@@ -67,19 +67,19 @@ memwall rules
 ## 6. Announce (copy lives in this folder)
 
 Order and timing:
-- [ ] Show HN (`show_hn.md`) — post Tue-Thu, 8-10am US Eastern. Stay at the
+- [ ] Show HN (`show_hn.md`) - post Tue-Thu, 8-10am US Eastern. Stay at the
       keyboard for 3 hours to answer every comment; that is most of the outcome.
-- [ ] X thread (`social.md`) — same morning, link the HN thread once it has traction.
-- [ ] Reddit (`social.md`) — r/AI_Agents and r/LocalLLaMA, next day (staggering avoids
+- [ ] X thread (`social.md`) - same morning, link the HN thread once it has traction.
+- [ ] Reddit (`social.md`) - r/AI_Agents and r/LocalLLaMA, next day (staggering avoids
       looking spammy and gives two news cycles).
-- [ ] LinkedIn (`social.md`) — same day as Reddit.
-- [ ] Blog post (`blog_post.md`) — publish on dev.to or a personal blog first so
+- [ ] LinkedIn (`social.md`) - same day as Reddit.
+- [ ] Blog post (`blog_post.md`) - publish on dev.to or a personal blog first so
       HN/X have somewhere deeper to click through to.
 
 ## 7. First week after launch
 
-- [ ] Answer every issue and comment fast — early responsiveness is the moat
+- [ ] Answer every issue and comment fast - early responsiveness is the moat
 - [ ] Open GitHub issues yourself for the roadmap (Zep/Letta/LangGraph adapters,
       policy packs, Phase 3 hosted monitoring) so contributors see direction
-- [ ] Note every "this flagged something real" report — those are your future
+- [ ] Note every "this flagged something real" report - those are your future
       case studies and the seed of the hosted product's waitlist

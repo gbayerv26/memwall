@@ -4,7 +4,7 @@
   "created_utc": "2026-10-19T18:38:06.697890+00:00",
   "platform": "Windows-11-10.0.26200-SP0",
   "python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
-  "python_executable": "C:\\Users\\Gary\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+  "python_executable": "C:\\Users\\<user>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
   "node": "v24.18.0",
   "backend": {
     "package": "@modelcontextprotocol/server-memory",
@@ -15,7 +15,7 @@
     {
       "name": "full-suite",
       "command": [
-        "C:\\Users\\Gary\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+        "C:\\Users\\<user>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
         "-m",
         "unittest",
         "discover",
@@ -31,7 +31,7 @@
     {
       "name": "version",
       "command": [
-        "C:\\Users\\Gary\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+        "C:\\Users\\<user>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
         "-m",
         "memwall",
         "--version"
@@ -42,7 +42,7 @@
     {
       "name": "example-scan",
       "command": [
-        "C:\\Users\\Gary\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
+        "C:\\Users\\<user>\\AppData\\Local\\Programs\\Python\\Python312\\python.exe",
         "-m",
         "memwall",
         "scan",

@@ -1,2 +1,2 @@
-Processing c:\users\gary\desktop\claude\new app\memwall
+Processing C:\Users\<user>\desktop\claude\new app\memwall
   Installing build dependencies: started

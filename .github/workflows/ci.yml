@@ -30,6 +30,7 @@ jobs:
         env:
           MEMWALL_REFERENCE_SERVER: .reference-backend/node_modules/@modelcontextprotocol/server-memory/dist/index.js
         run: python -m unittest tests.test_reference_backend -v
-      - name: Self-scan the example store (CI gate demo)
-        run: python -m memwall scan examples --fail-on critical --quiet
-        continue-on-error: true
+      - name: Self-scan repository (CI gate)
+        run: python -m memwall scan . --fail-on high
+      - name: Deterministic eval harness self-check
+        run: python -m memwall eval --self-check

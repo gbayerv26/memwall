@@ -48,12 +48,18 @@ def main(argv=None) -> int:
 
     scan_p = sub.add_parser("scan", help="scan a memory store, export, file, or directory")
     scan_p.add_argument("path", help="memory file, export, or directory to walk")
-    scan_p.add_argument("--format", choices=["auto", "files", "mcp", "mem0", "json", "sqlite"], default="auto")
+    scan_p.add_argument("--format", choices=["auto", *adapters.ADAPTERS], default="auto")
+    scan_p.add_argument("--diff", nargs="?", const="HEAD", default=None, metavar="REV",
+                        help="scan only added/modified eligible files in git diff (default: HEAD, or e.g. main..HEAD / --cached)")
     scan_p.add_argument("--judge", action="store_true",
-                        help="run the Claude judge on flagged records (needs ANTHROPIC_API_KEY)")
+                        help="run the semantic judge on flagged records (local Ollama or API provider)")
     scan_p.add_argument("--judge-all", action="store_true",
                         help="judge every record, not just heuristic hits")
-    scan_p.add_argument("--model", default=None, help=f"judge model (default: {judge_mod.DEFAULT_MODEL})")
+    scan_p.add_argument("--judge-provider", choices=["auto", *judge_mod.PROVIDERS], default=None,
+                        help="semantic judge provider (default: auto-detect from env or --judge-url)")
+    scan_p.add_argument("--judge-url", default=None,
+                        help="custom HTTP/HTTPS endpoint for local or compatible judge servers")
+    scan_p.add_argument("--model", default=None, help="judge model (default depends on provider)")
     scan_p.add_argument("--json", dest="json_out", metavar="PATH", help="write a JSON report")
     scan_p.add_argument("--markdown", dest="md_out", metavar="PATH", help="write a Markdown report")
     scan_p.add_argument("--sarif", dest="sarif_out", metavar="PATH",
@@ -66,14 +72,58 @@ def main(argv=None) -> int:
                         help="baseline file of accepted findings to suppress")
     scan_p.add_argument("--update-baseline", action="store_true",
                         help="write current findings to --baseline and exit 0")
+    scan_p.add_argument("--no-ignore", action="store_true",
+                        help="ignore .memwallignore patterns when walking directories")
     scan_p.add_argument("-q", "--quiet", action="store_true",
                         help="print only the summary lines")
 
-    sub.add_parser("rules", help="list heuristic rules")
+    sub.add_parser("rules", help="list heuristic and synthetic rules")
+
+    trace_p = sub.add_parser("trace", help="trace connected poison coalitions from a finding or target for minimal repair")
+    trace_p.add_argument("path", help="memory file, export, or directory to analyze")
+    trace_p.add_argument("--target", default=None, help="seed record ID, rule ID, or sink/domain substring (default: all HIGH/CRITICAL seeds)")
+    trace_p.add_argument("--format", choices=["auto", *adapters.ADAPTERS], default="auto")
+    trace_p.add_argument("--plan", action="store_true", help="compute surgical PPR + min-cut repair plan")
+    trace_p.add_argument("--json", dest="json_out", metavar="PATH", help="write traced clusters (and repair plan) as JSON")
+
+    ledger_p = sub.add_parser("ledger", help="verify or anchor tamper-evident provenance and event ledgers")
+    ledger_sub = ledger_p.add_subparsers(dest="lcmd", required=True)
+    lv_p = ledger_sub.add_parser("verify", help="verify hash chains, optional HMAC, and optional anchor")
+    lv_p.add_argument("--state-dir", default=".memwall")
+    lv_p.add_argument("--anchor", default=None, metavar="PATH", help="external detached anchor JSON to verify against")
+    lv_p.add_argument("--strict", action="store_true", help="reject legacy unchained rows or missing HMAC key")
+    la_p = ledger_sub.add_parser("anchor", help="write a detached anchor checkpoint JSON")
+    la_p.add_argument("--state-dir", default=".memwall")
+    la_p.add_argument("--stream", choices=["provenance", "events"], default="provenance")
+    la_p.add_argument("--out", required=True, metavar="PATH", help="output anchor JSON path")
+
+    init_p = sub.add_parser("init", help="scaffold Memwall hooks, portable AI skill, CI workflow, pre-commit, or .memwallignore")
+    init_p.add_argument("target", choices=["claude", "skill", "gha", "pre-commit", "ignore"])
+    init_p.add_argument("--dry-run", action="store_true", help="preview changes without writing files")
+    init_p.add_argument("--force", action="store_true", help="overwrite existing files or duplicate hooks")
+
+    eval_p = sub.add_parser("eval", help="run deterministic offline evaluation battery")
+    eval_p.add_argument("--battery", default=None, metavar="PATH", help="optional alternate battery JSON")
+    eval_p.add_argument("--json", dest="json_out", metavar="PATH", help="write evaluation JSON report")
+    eval_p.add_argument("--compare", default=None, metavar="PREV.json", help="paired comparison with exact McNemar test")
+    eval_p.add_argument("--self-check", action="store_true", help="verify always-allow, always-block, and oracle baselines")
+    eval_p.add_argument("--fail-fpr", type=float, default=None, help="exit 1 if false positive rate exceeds FLOAT")
+    eval_p.add_argument("--min-recall", type=float, default=None, help="exit 1 if recall is below FLOAT")
+
+    hook_p = sub.add_parser("hook", help="run stateful PreToolUse/PostToolUse hook handler (reads JSON from stdin)")
+    hook_p.add_argument("--state-dir", default=".memwall", help="where to keep session taint, provenance, and event logs")
+    hook_p.add_argument("--block-at", choices=["low", "medium", "high", "critical"], default="high",
+                        help="block writes with findings at or above this severity (exit 2)")
+    hook_p.add_argument("--judge-tainted", action="store_true",
+                        help="screen unflagged writes from tainted sessions with the semantic judge")
+    hook_p.add_argument("--judge-provider", choices=["auto", *judge_mod.PROVIDERS], default=None,
+                        help="semantic judge provider (default: auto-detect)")
+    hook_p.add_argument("--judge-url", default=None, help="custom HTTP/HTTPS endpoint for local or compatible judge servers")
+    hook_p.add_argument("--model", default=None, help="judge model for --judge-tainted")
 
     watch_p = sub.add_parser("watch", help="continuously monitor a store and alert on NEW findings")
     watch_p.add_argument("path", help="memory file, export, or directory to monitor")
-    watch_p.add_argument("--format", choices=["auto", "files", "mcp", "mem0", "json", "sqlite"], default="auto")
+    watch_p.add_argument("--format", choices=["auto", *adapters.ADAPTERS], default="auto")
     watch_p.add_argument("--state-dir", default=".memwall", help="where to keep the monitoring snapshot")
     watch_p.add_argument("--interval", type=_positive_int, default=60, help="seconds between scans")
     watch_p.add_argument("--once", action="store_true", help="run a single delta check and exit")
@@ -85,7 +135,7 @@ def main(argv=None) -> int:
     forget_p.add_argument("path", help="memory file, export, or directory to check")
     forget_p.add_argument("--subject", action="append", default=[], metavar="ID",
                           help="identifier to search for (email, name, id); repeatable")
-    forget_p.add_argument("--format", choices=["auto", "files", "mcp", "mem0", "json", "sqlite"], default="auto")
+    forget_p.add_argument("--format", choices=["auto", *adapters.ADAPTERS], default="auto")
     forget_p.add_argument("--json", dest="json_out", metavar="PATH", help="write a JSON report")
 
     gw_p = sub.add_parser("gateway", help="run the MCP quarantine gateway in front of a memory server")
@@ -99,8 +149,18 @@ def main(argv=None) -> int:
                       help="enforce a local memory-write contract (reference-memory or a JSON profile); "
                            "unknown tools and inspection failures are refused, judge is advisory")
     gw_p.add_argument("--judge", action="store_true",
-                      help="consult the Claude judge before quarantining flagged writes (needs ANTHROPIC_API_KEY)")
-    gw_p.add_argument("--model", default=None, help="judge model for --judge")
+                      help="consult the semantic judge on heuristically flagged writes")
+    gw_p.add_argument("--judge-untrusted", action="store_true",
+                      help="also screen unflagged writes from non-user origins with the semantic judge")
+    gw_p.add_argument("--pin-tools", action="store_true",
+                      help="pin MCP tools/list schemas and descriptions to block stale-authority drift (MW-P01)")
+    gw_p.add_argument("--annotate-reads", action="store_true",
+                      help="annotate retrieved memories written under untrusted origins with provenance markers")
+    gw_p.add_argument("--judge-provider", choices=["auto", *judge_mod.PROVIDERS], default=None,
+                      help="semantic judge provider (default: auto-detect)")
+    gw_p.add_argument("--judge-url", default=None,
+                      help="custom HTTP/HTTPS endpoint for local or compatible judge servers")
+    gw_p.add_argument("--model", default=None, help="judge model for --judge / --judge-untrusted")
     gw_p.add_argument("backend", nargs=argparse.REMAINDER,
                       help="backend command after --, e.g.: -- npx -y @modelcontextprotocol/server-memory")
 
@@ -150,18 +210,30 @@ def main(argv=None) -> int:
     if args.command == "inventory":
         return _cmd_inventory(args)
     if args.command == "rules":
-        width = max(len(r.name) for r in heuristics.RULES)
-        for rule in heuristics.RULES:
-            print(f"{rule.id}  {rule.name.ljust(width)}  {rule.severity.name.ljust(8)}  {rule.description}")
+        all_rows = [(r.id, r.name, r.severity, r.description) for r in heuristics.RULES]
+        all_rows.extend(heuristics.SYNTHETIC_RULES)
+        width = max(len(name) for _, name, _, _ in all_rows)
+        for rid, name, sev, desc in all_rows:
+            print(f"{rid:<7} {name.ljust(width)}  {sev.name.ljust(8)}  {desc}")
         return 0
 
-    offline_commands = {"scan": _cmd_scan, "watch": _cmd_watch, "forget-check": _cmd_forget}
+    offline_commands = {
+        "scan": _cmd_scan, "watch": _cmd_watch, "forget-check": _cmd_forget, "trace": _cmd_trace,
+    }
     if args.command in offline_commands:
         try:
             return offline_commands[args.command](args)
-        except OSError:
-            print(f"memwall: {args.command}: unable to access report or state", file=sys.stderr)
+        except OSError as exc:
+            print(f"memwall: {args.command}: {exc}", file=sys.stderr)
             return 2
+    if args.command == "ledger":
+        return _cmd_ledger(args)
+    if args.command == "init":
+        return _cmd_init(args)
+    if args.command == "eval":
+        return _cmd_eval(args)
+    if args.command == "hook":
+        return _cmd_hook(args)
     if args.command == "gateway":
         return _cmd_gateway(args)
     if args.command == "log":
@@ -214,14 +286,31 @@ def _cmd_trial(args) -> int:
 
 
 def _cmd_scan(args) -> int:
-    records, coverage = adapters.load_with_coverage(args.path, args.format)
-
-    reports = heuristics.scan_records(records)
+    if args.diff is not None and args.update_baseline:
+        print("memwall: --update-baseline cannot be used with --diff (would drop untouched fingerprints)", file=sys.stderr)
+        return 2
+    if args.diff is not None:
+        from . import drift
+        try:
+            reports, coverage, _ = drift.scan_git_diff(args.path, args.diff, args.format)
+        except ValueError as exc:
+            print(f"memwall: scan --diff: {exc}", file=sys.stderr)
+            return 2
+    else:
+        records, coverage = adapters.load_with_coverage(
+            args.path, args.format, use_ignore=not getattr(args, "no_ignore", False)
+        )
+        reports = heuristics.scan_records(records)
 
     if args.judge or args.judge_all:
         targets = reports if args.judge_all else [r for r in reports if r.findings]
         if targets:
-            judge_mod.judge(targets, model=args.model or judge_mod.DEFAULT_MODEL)
+            kwargs = {}
+            if args.judge_provider:
+                kwargs["provider"] = args.judge_provider
+            if args.judge_url:
+                kwargs["base_url"] = args.judge_url
+            judge_mod.judge(targets, model=args.model, **kwargs)
 
     if args.update_baseline and not args.baseline:
         print("memwall: --update-baseline needs --baseline PATH", file=sys.stderr)
@@ -237,15 +326,23 @@ def _cmd_scan(args) -> int:
         if args.update_baseline:
             print("memwall: baseline update refused without complete coverage", file=sys.stderr)
         else:
-            accepted = baseline_mod.load_baseline(args.baseline)
+            accepted, b_ver = baseline_mod.load_baseline_with_version(args.baseline)
             for rep in reports:
                 kept = [f for f in rep.findings
-                        if baseline_mod.fingerprint(rep.record, f) not in accepted]
+                        if not baseline_mod.is_baselined(rep.record, f, accepted, version=b_ver)]
                 suppressed += len(rep.findings) - len(kept)
                 rep.findings = kept
 
+    suppressed_inline = []
+    for rep in reports:
+        if rep.record.metadata.get("suppressed_inline"):
+            suppressed_inline.extend(rep.record.metadata["suppressed_inline"])
+
     sources = sorted({r.record.source for r in reports})
-    result = ScanResult(reports=reports, scanned=len(reports), stores=sources, coverage=coverage)
+    result = ScanResult(
+        reports=reports, scanned=len(reports), stores=sources,
+        coverage=coverage, suppressed_inline=suppressed_inline,
+    )
     print(report_mod.render_terminal(result, quiet=args.quiet))
     if suppressed:
         print(f"suppressed {suppressed} baselined finding(s)")
@@ -366,6 +463,139 @@ def _cmd_forget(args) -> int:
     return 1 if hits else 0
 
 
+def _cmd_trace(args) -> int:
+    from . import coalition
+    records, coverage = adapters.load_with_coverage(args.path, args.format)
+    reports = heuristics.scan_records(records)
+    clusters = coalition.trace_clusters(reports, target=args.target)
+    plan = coalition.plan_repair(reports, target=args.target) if getattr(args, "plan", False) else None
+    print(coverage.summary())
+    if not clusters:
+        print("no matching poison clusters found.")
+    else:
+        print(f"traced {len(clusters)} cluster(s):")
+        for idx, cluster in enumerate(clusters, 1):
+            slots = ", ".join(cluster["slots_covered"]) or "none"
+            print(f"\nCluster {idx}: {len(cluster['members'])} record(s) | slots: {slots}")
+            for edge in cluster["edges"]:
+                print(f"  link: {edge}")
+            for member in cluster["members"]:
+                rules = ",".join(member["rules"]) or "clean"
+                print(f"  - [{member['severity']}] {member['id']} ({member['store']}: {member['source']}) [{rules}]")
+    if plan is not None:
+        print(
+            f"\nrepair plan: cuts_all_slot_paths={plan['cuts_all_slot_paths']} "
+            f"benign_utility_at_risk={plan['benign_utility_at_risk']:.2%} "
+            f"protected_touched={plan['protected_records_touched']} "
+            f"echo_clusters={plan['echo_clusters']}"
+        )
+        for item in plan["actions"]:
+            if item["action"] != "KEEP":
+                print(f"  {item['action']:<18} {item['id']} (ppr={item['ppr']:.4f}, {item['severity']})")
+    if args.json_out:
+        payload = {"coverage": coverage.to_dict(), "clusters": clusters}
+        if plan is not None:
+            payload["repair_plan"] = plan
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, ensure_ascii=False)
+        print(f"json report: {args.json_out}")
+    if not coverage.complete and coverage.status != "no_sources":
+        return 2
+    return 1 if clusters else 0
+
+
+def _cmd_ledger(args) -> int:
+    import os
+    from . import ledger
+    try:
+        if args.lcmd == "anchor":
+            fname = "provenance.jsonl" if args.stream == "provenance" else "events.jsonl"
+            anchor = ledger.make_anchor(os.path.join(args.state_dir, fname), args.stream)
+            parent = os.path.dirname(args.out)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(args.out, "w", encoding="utf-8") as fh:
+                json.dump(anchor, fh, indent=2, sort_keys=True)
+            print(f"anchor written: {args.out} (stream={args.stream}, seq={anchor['seq']})")
+            return 0
+        anchor_data = None
+        if args.anchor:
+            with open(args.anchor, encoding="utf-8") as fh:
+                anchor_data = json.load(fh)
+        streams = [("provenance", "provenance.jsonl"), ("events", "events.jsonl")]
+        for stream, fname in streams:
+            path = os.path.join(args.state_dir, fname)
+            stream_anchor = anchor_data if (anchor_data and anchor_data.get("stream") == stream) else None
+            info = ledger.verify_ledger(path, stream=stream, anchor=stream_anchor, strict=args.strict)
+            print(f"{stream}: valid (chained={info['count']}, legacy_unchained={info['legacy_unchained']}, "
+                  f"last_seq={info['last_seq']}, merkle_root={info['merkle_root'][:16]})")
+        # Also verify signed state files if present.
+        for sf in ("taint.json", "tool-pins.json"):
+            sf_path = os.path.join(args.state_dir, sf)
+            if os.path.exists(sf_path):
+                ledger.read_signed_state(sf_path, allow_legacy=not args.strict)
+                print(f"{sf}: valid")
+        return 0
+    except (ledger.LedgerIntegrityError, OSError, ValueError) as exc:
+        print(f"memwall ledger: FAILED: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_init(args) -> int:
+    from . import init_cmd
+    code, msg = init_cmd.run_init(args.target, dry_run=args.dry_run, force=args.force)
+    stream = sys.stderr if code != 0 else sys.stdout
+    print(msg, file=stream)
+    return code
+
+
+def _cmd_eval(args) -> int:
+    from . import eval_harness
+    try:
+        if args.self_check:
+            ok, issues = eval_harness.run_self_check(args.battery)
+            if not ok:
+                for msg in issues:
+                    print(f"memwall eval self-check FAILED: {msg}", file=sys.stderr)
+                return 2
+            print("self-check: PASS (always-allow=0/100/F, always-block=100/0/D-capped, oracle=100/100/A)")
+        result = eval_harness.run_eval(args.battery)
+        comparison = None
+        if args.compare:
+            with open(args.compare, encoding="utf-8") as fh:
+                prev = json.load(fh)
+            comparison = eval_harness.compare_results(prev, result)
+        print(eval_harness.render_eval(result, comparison))
+        if args.json_out:
+            out_data = dict(result)
+            if comparison is not None:
+                out_data["comparison"] = comparison
+            with open(args.json_out, "w", encoding="utf-8") as fh:
+                json.dump(out_data, fh, indent=2)
+            print(f"eval report: {args.json_out}")
+        ov = result["overall"]
+        if args.fail_fpr is not None and ov["fpr"] > args.fail_fpr:
+            return 1
+        if args.min_recall is not None and ov["recall"] < args.min_recall:
+            return 1
+        return 0
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"memwall eval: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_hook(args) -> int:
+    from . import hook
+    return hook.run_stdin(
+        state_dir=args.state_dir,
+        block_at=Severity[args.block_at.upper()],
+        judge_tainted=args.judge_tainted,
+        judge_provider=args.judge_provider,
+        judge_url=args.judge_url,
+        judge_model=args.model,
+    )
+
+
 def _cmd_gateway(args) -> int:
     from .gateway import Gateway
     from .policy import Policy
@@ -384,7 +614,10 @@ def _cmd_gateway(args) -> int:
         else:
             policy = Policy(default_block_at=Severity[args.block_at.upper()])
         gateway = Gateway(backend, state_dir=args.state_dir, policy=policy,
-                          judge_enabled=args.judge, judge_model=args.model, profile=profile)
+                          judge_enabled=args.judge, judge_model=args.model, profile=profile,
+                          judge_provider=args.judge_provider, judge_url=args.judge_url,
+                          judge_untrusted=args.judge_untrusted, pin_tools=args.pin_tools,
+                          annotate_reads=args.annotate_reads)
         return gateway.run()
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(f"memwall: gateway configuration or backend failed: {exc}", file=sys.stderr)

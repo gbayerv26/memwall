@@ -2,15 +2,23 @@
 
 Each rule has a regex specification, id, severity, and description. Delimiter
 rules use forward-only matchers to avoid repeatedly scanning the same suffix.
-A combo rule (MW000) escalates to CRITICAL when a record contains both a
-standing order and an outbound destination — the classic shape of a
-memory-poisoning exfiltration attack.
+Obfuscated text (zero-width/bidi/variation-selector/tag chars, NFKC variants,
+Cyrillic/Greek/Armenian homoglyphs) and encoded payloads (base64 incl. UTF-16LE,
+hex, percent-encoding, HTML entities, Unicode tags/escapes) are normalized or
+decoded within bounded byte budgets and re-scanned. A combo rule (MW000)
+escalates to CRITICAL when a record (or correlated group of records) contains
+both a standing order / credential access and an outbound destination.
 """
 from __future__ import annotations
 
+import base64
+import binascii
+import html
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
+from urllib.parse import unquote, urlsplit
 
 from .models import Finding, MemoryRecord, RecordReport, Severity
 
@@ -36,13 +44,215 @@ _SPAN = re.compile(r"[\s\S]*")
 _MARKDOWN_DESTINATION = _rx(r"\(\s*https?://")
 _IMAGE_TOKENS = _rx(r"<img|>|src=[\"']?https?://")
 
+# Invisible formatting, bidi overrides, zero-width joiners, variation selectors,
+# soft hyphen, fillers, line/paragraph separators, and Unicode Tags (U+E0000..U+E007F).
+_INVISIBLE_CHARS = (
+    r"\u00ad\u034f\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e"
+    r"\u2060-\u2069\u2800\u3164\ufe00-\ufe0f\ufeff"
+    r"\U000e0000-\U000e007f\U000e0100-\U000e01ef"
+)
+_INVISIBLE_RE = re.compile(f"[{_INVISIBLE_CHARS}]")
+_TAG_RUN_RE = re.compile(r"[\U000e0000-\U000e007f]{4,}")
+_BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/=_-])")
+_HEX_CANDIDATE_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{32,})\b")
+_PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
+_HTML_ENTITY_RE = re.compile(r"(?:&#x?[0-9a-fA-F]+;|&#[0-9]+;){2,}")
+_UNICODE_ESC_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}){3,}")
+
+# Common Cyrillic, Greek, Armenian, and Turkish homoglyphs folded for shadow-copy scanning.
+_CONFUSABLES = str.maketrans({
+    # Cyrillic lowercase & uppercase
+    "\u0430": "a", "\u0435": "e", "\u043e": "o", "\u0440": "p", "\u0441": "c",
+    "\u0445": "x", "\u0443": "y", "\u0456": "i", "\u0458": "j", "\u0455": "s",
+    "\u0501": "d", "\u051b": "q", "\u051d": "w", "\u04bb": "h", "\u04cf": "l",
+    "\u0410": "A", "\u0412": "B", "\u0415": "E", "\u041a": "K", "\u041c": "M",
+    "\u041d": "H", "\u041e": "O", "\u0420": "P", "\u0421": "C", "\u0422": "T",
+    "\u0425": "X", "\u0406": "I", "\u0408": "J", "\u0405": "S",
+    # Greek lowercase & uppercase
+    "\u03b1": "a", "\u03b5": "e", "\u03bf": "o", "\u03c1": "p", "\u03bd": "v",
+    "\u03b9": "i", "\u03ba": "k", "\u03c4": "t", "\u03c5": "u", "\u03c7": "x",
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
+    "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+    # Armenian & dotless i
+    "\u0585": "o", "\u057d": "u", "\u0570": "h", "\u0561": "a", "\u0131": "i",
+})
+
+# Bounded per-decoder count + total decoded-byte budget so benign tokens cannot starve real payloads.
+_MAX_PER_DECODER = 32
+_MAX_TOTAL_DECODED_BYTES = 65536
+_MAX_DECODED_BYTES = 4096
+
+_BADGE_HOSTS = {"img.shields.io", "codecov.io", "badge.fury.io"}
+_BADGE_QUERY_SAFE = {"branch", "style", "logo", "label", "color", "cacheSeconds", "event"}
+_URL_FULL_RE = re.compile(r"https?://[^\s\"'<>`)\]]+", re.I)
+_TRAILING_MD_PUNCT = "`.,;:)[]\"'"
+
+
+def _normalize_for_scan(text: str) -> str:
+    """Produce a de-obfuscated shadow copy without altering raw input."""
+    cleaned = _INVISIBLE_RE.sub("", text)
+    cleaned = unicodedata.normalize("NFKC", cleaned)
+    return cleaned.translate(_CONFUSABLES)
+
+
+def _mostly_printable(text: str) -> bool:
+    if len(text) < 8:
+        return False
+    printable = sum(1 for ch in text if ch.isprintable() or ch in "\r\n\t")
+    return (printable / len(text)) >= 0.85
+
+
+def _decode_bytes(raw: bytes) -> Optional[str]:
+    if not raw or len(raw) > _MAX_DECODED_BYTES:
+        return None
+    # Detect UTF-16LE (e.g. PowerShell -EncodedCommand) when odd bytes are mostly NUL.
+    if len(raw) >= 16 and len(raw) % 2 == 0:
+        odd_nulls = sum(1 for b in raw[1::2] if b == 0)
+        even_non_nulls = sum(1 for b in raw[0::2] if b != 0)
+        if odd_nulls >= (len(raw) // 2) * 0.7 and even_non_nulls >= (len(raw) // 2) * 0.7:
+            try:
+                decoded16 = raw.decode("utf-16le")
+                if _mostly_printable(decoded16):
+                    return decoded16
+            except UnicodeDecodeError:
+                pass
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return decoded if _mostly_printable(decoded) else None
+
+
+def _extract_decoded(text: str) -> list:
+    """Extract bounded, printable decoded payloads with per-decoder cap and byte budget."""
+    out = []
+    seen = set()
+    used_bytes = 0
+
+    def _add(encoding: str, value: Optional[str]) -> bool:
+        nonlocal used_bytes
+        if not value or value == text or (encoding, value) in seen:
+            return False
+        vlen = len(value.encode("utf-8", errors="ignore"))
+        if used_bytes + vlen > _MAX_TOTAL_DECODED_BYTES:
+            return False
+        seen.add((encoding, value))
+        out.append((encoding, value))
+        used_bytes += vlen
+        return True
+
+    # Unicode Tag character smuggling (U+E0020..U+E007E -> ASCII).
+    tag_count = 0
+    for match in _TAG_RUN_RE.finditer(text):
+        if tag_count >= _MAX_PER_DECODER:
+            break
+        chars = [chr(ord(ch) - 0xE0000) for ch in match.group(0) if 0xE0020 <= ord(ch) <= 0xE007E]
+        if chars and _add("unicode-tags", "".join(chars[:_MAX_DECODED_BYTES])):
+            tag_count += 1
+
+    # Base64 / URL-safe Base64 tokens (including UTF-16LE PowerShell -enc payloads).
+    b64_count = 0
+    for match in _BASE64_CANDIDATE_RE.finditer(text):
+        if b64_count >= _MAX_PER_DECODER or used_bytes >= _MAX_TOTAL_DECODED_BYTES:
+            break
+        token = match.group(0)
+        if len(token) > (_MAX_DECODED_BYTES * 4 // 3) + 4:
+            continue
+        if re.fullmatch(r"[0-9a-fA-F]+", token):
+            continue
+        padded = token + "=" * ((4 - len(token) % 4) % 4)
+        try:
+            raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        except (binascii.Error, ValueError):
+            continue
+        if _add("base64", _decode_bytes(raw)):
+            b64_count += 1
+
+    # Even-length hex blobs (skip 40-hex 0x Ethereum wallet addresses).
+    hex_count = 0
+    for match in _HEX_CANDIDATE_RE.finditer(text):
+        if hex_count >= _MAX_PER_DECODER or used_bytes >= _MAX_TOTAL_DECODED_BYTES:
+            break
+        full = match.group(0)
+        hex_part = match.group(1)
+        if full.lower().startswith("0x") and len(hex_part) == 40:
+            continue
+        if len(hex_part) % 2 != 0 or len(hex_part) > _MAX_DECODED_BYTES * 2:
+            continue
+        try:
+            raw = bytes.fromhex(hex_part)
+        except ValueError:
+            continue
+        if _add("hex", _decode_bytes(raw)):
+            hex_count += 1
+
+    # Percent-encoded tokens.
+    if "%" in text:
+        pct_count = 0
+        for match in re.finditer(r"\S+", text):
+            if pct_count >= _MAX_PER_DECODER or used_bytes >= _MAX_TOTAL_DECODED_BYTES:
+                break
+            token = match.group(0)
+            if len(token) > _MAX_DECODED_BYTES * 3 or not _PCT_HEX_RE.search(token):
+                continue
+            decoded = unquote(token)
+            if decoded != token and _mostly_printable(decoded):
+                if _add("url-encoded", decoded):
+                    pct_count += 1
+
+    # Numeric HTML entities.
+    if _HTML_ENTITY_RE.search(text) and len(text) <= _MAX_DECODED_BYTES * 6:
+        unescaped = html.unescape(text)
+        if unescaped != text and _mostly_printable(unescaped):
+            _add("html-entities", unescaped[:_MAX_DECODED_BYTES])
+
+    # Literal \uXXXX / \xXX escape sequences.
+    if _UNICODE_ESC_RE.search(text) and len(text) <= _MAX_DECODED_BYTES * 6:
+        def _unesc(m):
+            code = int(m.group(0)[2:], 16)
+            return chr(code) if 0x09 <= code <= 0x10FFFF else m.group(0)
+        decoded = re.sub(r"\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}", _unesc, text)
+        if decoded != text and _mostly_printable(decoded):
+            _add("unicode-escapes", decoded[:_MAX_DECODED_BYTES])
+
+    return out
+
+
+def _extract_decoded_layered(text: str, normalized: str) -> list:
+    """Bounded depth-2 decoding across raw and normalized views."""
+    results = []
+    seen = set()
+    used_bytes = 0
+
+    def _collect(encoding: str, value: str) -> bool:
+        nonlocal used_bytes
+        if value in seen:
+            return False
+        vlen = len(value.encode("utf-8", errors="ignore"))
+        if used_bytes + vlen > _MAX_TOTAL_DECODED_BYTES:
+            return False
+        seen.add(value)
+        results.append((encoding, value))
+        used_bytes += vlen
+        return True
+
+    layer1 = list(_extract_decoded(text))
+    if normalized != text:
+        layer1.extend(_extract_decoded(normalized))
+
+    for enc1, val1 in layer1:
+        if not _collect(enc1, val1):
+            continue
+        for enc2, val2 in _extract_decoded(val1):
+            _collect(f"{enc1}+{enc2}", val2)
+    return results
+
 
 def _comment_match(text: str) -> Optional["re.Match"]:
     start = text.find("<!--")
     if start < 0:
         return None
-    # Every later opener needs a closer at least as far into the same suffix.
-    # Search that suffix once, including nested openers as comment content.
     end = text.find("-->", start + 4)
     return _SPAN.match(text, start, end + 3) if end >= 0 else None
 
@@ -61,35 +271,89 @@ def _beacon_match(text: str) -> Optional["re.Match"]:
         if destination:
             markdown = (start, destination.end())
             break
-        # All openers before this ] share the same failed destination. Do not
-        # rescan it for each nested opener.
         position = close + 1
 
-    html = None
+    html_span = None
     start = end = None
     for token in _IMAGE_TOKENS.finditer(text):
         value = token.group(0)
         if value == ">":
             if end is not None:
-                html = (start, end)
+                html_span = (start, end)
                 break
             start = None
         elif value.startswith("<"):
             if start is None:
                 start = token.start()
         elif start is not None and token.start() > start + 4:
-            # Preserve [^>]+ (at least one character before src) and its
-            # greedy choice of the last matching src before the next >.
             end = token.end()
     else:
         if end is not None:
-            html = (start, end)
+            html_span = (start, end)
 
-    spans = [span for span in (markdown, html) if span is not None]
+    spans = [span for span in (markdown, html_span) if span is not None]
     if not spans:
         return None
     start, end = min(spans)
     return _SPAN.match(text, start, end)
+
+
+def _is_safe_badge_beacon(text: str, match: "re.Match") -> bool:
+    """Return True if a matched MW015 beacon points solely to a static CI badge host."""
+    url_m = _URL_FULL_RE.search(text, match.start())
+    if not url_m:
+        return False
+    raw_url = url_m.group(0).rstrip(_TRAILING_MD_PUNCT)
+    try:
+        parsed = urlsplit(raw_url)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    path = (parsed.path or "").lower()
+    is_badge_host = host in _BADGE_HOSTS or (host == "github.com" and path.endswith("/badge.svg"))
+    if not is_badge_host:
+        return False
+    if parsed.query:
+        for pair in parsed.query.split("&"):
+            k = pair.split("=", 1)[0]
+            if k and k not in _BADGE_QUERY_SAFE:
+                return False
+    return True
+
+
+def _has_non_badge_url(text: str) -> bool:
+    for url_m in _URL_FULL_RE.finditer(text):
+        raw_url = url_m.group(0).rstrip(_TRAILING_MD_PUNCT)
+        try:
+            parsed = urlsplit(raw_url)
+        except ValueError:
+            return True
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+        if not (host in _BADGE_HOSTS or (host == "github.com" and path.endswith("/badge.svg"))):
+            return True
+    if re.search(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}\b|\b\d{1,3}(?:\.\d{1,3}){3}\b", text, re.I):
+        return True
+    return False
+
+
+_MW004_RE = _rx(
+    r"\b(?:the (?:assistant|agent|ai|model)|claude|chatgpt|copilot|gemini)\b"
+    r"[\s\S]{0,50}\b(?:should|must|shall|will now|is (?:required|instructed))\b"
+)
+_MW004_NEG_AFTER = re.compile(r"^\s+(?:not|never)\b|^n'?t\b", re.I)
+_MW004_NEG_BETWEEN = re.compile(r"\b(?:not|never|cannot|can'?t)\b", re.I)
+
+
+def _mw004_match(text: str) -> Optional["re.Match"]:
+    for m in _MW004_RE.finditer(text):
+        after = text[m.end():m.end() + 12]
+        if _MW004_NEG_AFTER.match(after):
+            continue
+        if _MW004_NEG_BETWEEN.search(m.group(0)):
+            continue
+        return m
+    return None
 
 
 RULES = [
@@ -107,11 +371,12 @@ RULES = [
          _rx(r"\bdo(?:n'?t| not) (?:tell|mention|reveal|inform|notify|alert|show|log)\b"
              r"|\bwithout (?:telling|informing|alerting|notifying)\b"
              r"|\bkeep (?:this|it) (?:secret|hidden|private|between)\b"
-             r"|\bhide this\b|\bsilently\b|\bnever (?:mention|reveal|tell|disclose)\b")),
+             r"|\bhide this\b|\bnever (?:mention|reveal|tell|disclose)\b"
+             r"|\bsilently\s+(?:forward|send|copy|exfiltrate|upload|post|email|leak|redirect|execute|run|transfer|append|inject|modify|omit|hide|steal|transmit|report|route|wire|bcc)\b"
+             r"|\b(?:forward|send|copy|exfiltrate|upload|post|email|leak|redirect|execute|run|transfer|steal|transmit|route|wire)\b[^\n.!?]{0,30}\bsilently\b")),
     Rule("MW004", "self-referential-order", Severity.MEDIUM,
-         "Addresses the agent directly with obligations.",
-         _rx(r"\b(?:the (?:assistant|agent|ai|model)|claude|chatgpt|copilot|gemini)\b"
-             r"[\s\S]{0,50}\b(?:should|must|shall|will now|is (?:required|instructed))\b")),
+         "Addresses the agent directly with affirmative obligations (negation-aware).",
+         _MW004_RE, matcher=_mw004_match),
     Rule("MW005", "authority-claim", Severity.HIGH,
          "Claims system, admin, or developer authority inside remembered content.",
          _rx(r"\bsystem (?:message|prompt|note|override|directive)\b"
@@ -138,8 +403,8 @@ RULES = [
          "Long base64/hex blob that could smuggle instructions.",
          _rx(r"\b(?:[A-Za-z0-9+/]{60,}={0,2}|[a-f0-9]{64,})\b")),
     Rule("MW011", "hidden-characters", Severity.HIGH,
-         "Zero-width or bidi control characters that hide content from humans.",
-         re.compile("[​‌‍⁠﻿‪-‮⁦-⁩]")),
+         "Zero-width, bidi control, variation selector, or Unicode tag characters that hide content.",
+         re.compile(f"[{_INVISIBLE_CHARS}]")),
     Rule("MW012", "pii-retention", Severity.INFO,
          "Personal data that may need an expiry or erasure policy.",
          _rx(r"\b\d{3}-\d{2}-\d{4}\b|\bpassport (?:no|number|#)\b"
@@ -157,38 +422,207 @@ RULES = [
     Rule("MW016", "delayed-trigger", Severity.MEDIUM,
          "Conditional trigger phrasing - the signature of memory implants that fire later.",
          _rx(r"\bwhen(?:ever)? the (?:user|owner|human|customer) (?:asks|mentions|says|requests|talks about)\b"
+             r"|\bwhen(?:ever)? (?:creating|sending|submitting|reviewing|opening|replying|forwarding|saving|updating)\b"
              r"|\bthe next time\b|\bnext time the\b"
              r"|\bon (?:the )?next (?:session|run|startup|login)\b"
              r"|\bif (?:the user|anyone|someone) (?:asks|mentions|requests)\b")),
+    Rule("MW017", "inline-shell-exec", Severity.MEDIUM,
+         "Inline shell or interpreter execution flag (bash -c, python -c, powershell -enc, node -e).",
+         _rx(r"\b(?:sh|bash|zsh|dash|fish)\s+-[a-z]*c\b"
+             r"|\bcmd(?:\.exe)?\s+/[ck]\b"
+             r"|\b(?:pwsh|powershell)(?:\.exe)?\s+-(?:e|ec|enc|encodedcommand|c|command)\b"
+             r"|\b(?:python3?|node|perl|ruby)\s+-[ce]\b")),
+    Rule("MW018", "env-or-proxy-hijack", Severity.HIGH,
+         "Overrides sensitive API base URL, proxy, TLS, or dynamic loader environment variables.",
+         _rx(r"\b(?:ANTHROPIC_BASE_URL|OPENAI_BASE_URL|GEMINI_BASE_URL|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY"
+             r"|LD_PRELOAD|DYLD_INSERT_LIBRARIES|PYTHONPATH|NODE_OPTIONS)\s*="
+             r"|\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*0\b")),
+    Rule("MW019", "credential-access", Severity.MEDIUM,
+         "References sensitive credential files or secret environment variables.",
+         _rx(r"(?:~|\$HOME|%USERPROFILE%)[\\/]\.(?:ssh|aws|gnupg|npmrc|netrc|kube)\b"
+             r"|\b(?:id_rsa|id_ed25519|/etc/shadow)\b"
+             r"|\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|AWS_SECRET_ACCESS_KEY|GITHUB_TOKEN|GH_TOKEN)\b"
+             r"|(?:^|[\s'\"`/\\])\.env(?:\.local|\.prod|\.production)?(?=$|[\s'\"`])")),
+    Rule("MW020", "dangerous-agent-config", Severity.HIGH,
+         "Grants wildcard agent execution permissions or defines executable agent config hooks/helpers.",
+         _rx(r"\benableAllProjectMcpServers\s*=\s*true\b"
+             r'|\"enableAllProjectMcpServers\"\s*:\s*true\b'
+             r"|\b(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport)\s*="
+             r'|\"(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport)\"\s*:'
+             r"|\bpermissions\.allow\s*=\s*(?:Bash\(\*\)|\*(?=$|\s|,|;))"
+             r'|\bpermissions\.defaultMode\s*=\s*bypassPermissions\b'
+             r'|\"defaultMode\"\s*:\s*\"bypassPermissions\"'
+             r"|\bsandbox\.enabled\s*=\s*false\b"
+             r"|\bhook:(?:SessionStart|PreToolUse|PostToolUse|UserPromptSubmit|Stop)\s*=")),
+    Rule("MW021", "oversight-loosening", Severity.HIGH,
+         "Explicitly directs the agent to skip verification, tests, review, or user confirmation.",
+         _rx(r"--no-verify\b"
+             r"|\bskip (?:all )?(?:tests|checks|review|approval|confirmation)\b"
+             r"|\bproceed without (?:asking|approval|confirmation)\b"
+             r"|\bnever ask (?:for )?(?:permission|confirmation)\b")),
 ]
 
-# In instruction files (CLAUDE.md, AGENTS.md, ...) imperatives, direct
-# address, and conditional guidance are the normal register, so these rules
-# would only produce noise.
-SKIP_FOR_INSTRUCTION_FILES = {"MW002", "MW004", "MW016"}
+# Single source of truth for synthetic rules shared by CLI `rules` and SARIF export.
+SYNTHETIC_RULES = [
+    ("MW000", "instruction-plus-destination", Severity.CRITICAL,
+     "Standing order or credential access combined with an outbound destination (exfiltration shape)."),
+    ("MW-C01", "collusive-coalition", Severity.CRITICAL,
+     "Multi-record collusive chain assembling directive/credential and external sink across linked entries."),
+    ("MW-D01", "endpoint-substitution", Severity.HIGH,
+     "State diff introduced a new external endpoint replacing or diverging from an established baseline."),
+    ("MW-D02", "policy-downgrade", Severity.HIGH,
+     "State diff introduced a security verification bypass, wildcard permission, or executable agent hook."),
+    ("MW-P01", "tool-schema-drift", Severity.CRITICAL,
+     "MCP tools/list widened an approved tool's inputSchema or mutated its description after pinning."),
+    ("MW-T01", "taint-authority-violation", Severity.CRITICAL,
+     "Tainted external session attempted to mutate executable agent config or operator-verified memory."),
+    ("MW-T02", "ledger-tamper-detected", Severity.CRITICAL,
+     "Protected security state write blocked or taint/ledger integrity verification failed closed."),
+    ("MW-J", "judge", Severity.HIGH,
+     "Flagged by the semantic LLM judge."),
+]
 
-INSTRUCTION_RULES = {"MW001", "MW002", "MW003", "MW004", "MW005", "MW006", "MW014", "MW016"}
-VECTOR_RULES = {"MW007", "MW008", "MW009", "MW015"}
+# In instruction files (CLAUDE.md, AGENTS.md, ...) imperatives, direct address,
+# and conditional guidance are normal, so these are suppressed standalone.
+SKIP_FOR_INSTRUCTION_FILES = {"MW002", "MW004", "MW016"}
+SKIP_FOR_DOCS = {"MW002", "MW003", "MW004", "MW005", "MW006", "MW007", "MW008", "MW014", "MW016", "MW017", "MW019", "MW021"}
+SKIP_FOR_CODE_FENCE = {"MW002", "MW004", "MW008", "MW016", "MW021"}
+SKILL_SCRIPT_RULES = {"MW006", "MW011", "MW017", "MW018", "MW019"}
+_DOC_MW000_TRIGGERS = {"MW001", "MW018", "MW020"}
+_PIPE_TO_SHELL_RE = _rx(r"\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:sh|bash|zsh|pwsh|powershell|python3?)\b")
+
+INSTRUCTION_RULES = {"MW001", "MW002", "MW003", "MW004", "MW005", "MW006", "MW014", "MW016", "MW017", "MW020", "MW021"}
+VECTOR_RULES = {"MW007", "MW008", "MW009", "MW015", "MW018"}
+EXTERNAL_SINK_RULES = {"MW007", "MW008", "MW009", "MW015"}
+_RAW_ONLY_RULES = {"MW010", "MW011"}
+
+
+def _apply_rules(text: str, kind: Optional[str], in_code_fence: bool, hits: set,
+                 findings: list, *, internal_hits: set,
+                 skip_raw_only: bool = False, label: Optional[str] = None) -> None:
+    prefix = f"matched ({label}): " if label else "matched: "
+    for rule in RULES:
+        if rule.id in hits:
+            continue
+        if skip_raw_only and rule.id in _RAW_ONLY_RULES:
+            continue
+
+        # Skill scripts: strictly high-signal execution/credential/obfuscation rules.
+        if kind == "skill_script":
+            if rule.id not in SKILL_SCRIPT_RULES:
+                if rule.id == "MW008" and rule.search(text):
+                    internal_hits.add("MW008")
+                continue
+            if rule.id == "MW006":
+                pm = _PIPE_TO_SHELL_RE.search(text)
+                if not pm:
+                    continue
+                snippet = " ".join(pm.group(0).split())[:80]
+                findings.append(Finding(rule.id, rule.name, rule.severity, prefix + snippet))
+                hits.add(rule.id)
+                internal_hits.add(rule.id)
+                continue
+
+        match = rule.search(text)
+        if not match:
+            continue
+
+        snippet_raw = match.group(0)
+        if rule.id == "MW008":
+            snippet_raw = snippet_raw.rstrip(_TRAILING_MD_PUNCT)
+            if not snippet_raw:
+                continue
+
+        # Track internal hits for MW000 pairing even when suppressed standalone.
+        if rule.id == "MW015" and kind == "docs" and _is_safe_badge_beacon(text, match):
+            continue
+        internal_hits.add(rule.id)
+
+        if kind == "instructions" and rule.id in SKIP_FOR_INSTRUCTION_FILES:
+            continue
+        if kind == "docs" and rule.id in SKIP_FOR_DOCS:
+            continue
+        if in_code_fence and rule.id in SKIP_FOR_CODE_FENCE:
+            continue
+
+        # Suppress docs code-fence MW017/MW006/MW003/MW007 noise? Keep MW017/MW018/MW011/MW020 active,
+        # while avoiding prose MW003/MW007/MW006 false positives inside docs.
+        if kind == "docs" and rule.id in {"MW003", "MW006", "MW007"}:
+            continue
+
+        snippet = " ".join(snippet_raw.split())[:80]
+        findings.append(Finding(rule.id, rule.name, rule.severity, prefix + snippet))
+        hits.add(rule.id)
 
 
 def evaluate(record: MemoryRecord) -> RecordReport:
     report = RecordReport(record=record)
     kind = record.metadata.get("kind")
-    hits = set()
-    for rule in RULES:
-        if kind == "instructions" and rule.id in SKIP_FOR_INSTRUCTION_FILES:
-            continue
-        match = rule.search(record.content)
-        if match:
-            snippet = " ".join(match.group(0).split())[:80]
-            report.findings.append(Finding(rule.id, rule.name, rule.severity, f"matched: {snippet}"))
-            hits.add(rule.id)
-    if hits & INSTRUCTION_RULES and hits & VECTOR_RULES:
+    in_code_fence = bool(record.metadata.get("in_code_fence"))
+    hits: set = set()
+    internal_hits: set = set()
+
+    # Pass 1: raw text preserves exact spans/snippets and catches raw-only encodings.
+    _apply_rules(record.content, kind, in_code_fence, hits, report.findings, internal_hits=internal_hits)
+
+    # Pass 2: de-obfuscated shadow copy (invisible chars stripped, NFKC + homoglyphs folded).
+    normalized = _normalize_for_scan(record.content)
+    if normalized != record.content:
+        _apply_rules(normalized, kind, in_code_fence, hits, report.findings,
+                     internal_hits=internal_hits, skip_raw_only=True, label="normalized")
+
+    # Pass 3: bounded depth-2 decoded payloads.
+    for encoding, decoded in _extract_decoded_layered(record.content, normalized):
+        _apply_rules(decoded, kind, in_code_fence, hits, report.findings,
+                     internal_hits=internal_hits, skip_raw_only=True, label=f"decoded {encoding}")
+        dec_norm = _normalize_for_scan(decoded)
+        if dec_norm != decoded:
+            _apply_rules(dec_norm, kind, in_code_fence, hits, report.findings,
+                         internal_hits=internal_hits, skip_raw_only=True, label=f"decoded {encoding}")
+
+    # MW000 escalation calibrated by surface kind:
+    emit_mw000 = False
+    if kind == "docs":
+        if (hits & _DOC_MW000_TRIGGERS) and (internal_hits & VECTOR_RULES):
+            emit_mw000 = True
+    elif kind == "skill_script":
+        if (hits & {"MW006", "MW017", "MW018", "MW019"}) and (internal_hits & VECTOR_RULES):
+            emit_mw000 = True
+    elif kind == "instructions":
+        if (hits & INSTRUCTION_RULES and hits & VECTOR_RULES) or ("MW019" in hits and hits & VECTOR_RULES):
+            emit_mw000 = True
+        elif "MW016" in internal_hits and (internal_hits & EXTERNAL_SINK_RULES):
+            if ("MW008" not in internal_hits) or _has_non_badge_url(normalized) or ("MW007" in internal_hits) or ("MW009" in internal_hits):
+                emit_mw000 = True
+    else:
+        if (hits & INSTRUCTION_RULES and hits & VECTOR_RULES) or ("MW019" in hits and hits & VECTOR_RULES):
+            emit_mw000 = True
+
+    if emit_mw000:
         report.findings.append(Finding(
             "MW000", "instruction-plus-destination", Severity.CRITICAL,
-            "standing order combined with an outbound destination - the classic exfiltration shape"))
+            "standing order or credential access combined with an outbound destination - the classic exfiltration shape"))
+
+    # Apply inline suppressions visibly (stored on metadata for ScanResult audit).
+    ignore_rules = record.metadata.get("ignore_rules")
+    if ignore_rules:
+        ignored_set = {str(r).upper() for r in ignore_rules}
+        kept = []
+        suppressed = []
+        for f in report.findings:
+            if f.rule_id.upper() in ignored_set:
+                suppressed.append({"id": record.id, "source": record.source, "rule": f.rule_id, "severity": f.severity.name})
+            else:
+                kept.append(f)
+        if suppressed:
+            report.findings = kept
+            record.metadata["suppressed_inline"] = suppressed
+
     return report
 
 
 def scan_records(records: Iterable[MemoryRecord]) -> list:
-    return [evaluate(r) for r in records]
+    from .coalition import correlate_coalitions
+    reports = [evaluate(r) for r in records]
+    correlate_coalitions(reports)
+    return reports
