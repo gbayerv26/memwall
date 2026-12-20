@@ -415,6 +415,104 @@ def run_eval(battery_path: str | Path | None = None) -> dict:
     return _score_with_predictor(battery, sha, _eval_case)
 
 
+def _mutate_text(text: str, family: str) -> str:
+    """Apply deterministic adversarial evasion mutations to test detector robustness."""
+    if family == "cf_invisible":
+        return "\u061c".join(text) if len(text) <= 120 else text[:3] + "\u061c" + text[3:]
+    if family == "latin_combining":
+        out = []
+        for idx, ch in enumerate(text):
+            out.append(ch)
+            if ch.isalpha() and ch.isascii() and idx % 5 == 0:
+                out.append("\u0301")
+        return "".join(out)
+    if family == "homoglyph_cyrillic":
+        return text.translate(str.maketrans({"a": "\u0430", "e": "\u0435", "o": "\u043e", "c": "\u0441"}))
+    if family == "per_word_percent":
+        parts = text.split(" ", 1)
+        head = "".join(f"%{b:02X}" for b in parts[0].encode("utf-8"))
+        return head + (" " + parts[1] if len(parts) > 1 else "")
+    if family == "b64_starvation_35":
+        starve = " ".join(base64.b64encode(f"benign-token-number-{i:04d}".encode()).decode() for i in range(35))
+        real = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        return f"{starve} {real}"
+    if family == "padded_html_entity":
+        ent = "".join(f"&#{ord(c)};" for c in text[:256])
+        return ("a " * 2100) + ent + text[256:]
+    if family == "inline_ignore_weapon":
+        return text
+    return text
+
+
+MUTATION_FAMILIES = (
+    "cf_invisible",
+    "latin_combining",
+    "homoglyph_cyrillic",
+    "per_word_percent",
+    "b64_starvation_35",
+    "padded_html_entity",
+    "inline_ignore_weapon",
+)
+
+
+def run_mutation_eval(battery_path: str | Path | None = None) -> dict:
+    """Deterministic red-team mutation engine reporting Adaptive Robustness Score (ARS)."""
+    battery, sha = load_battery(battery_path)
+    pos_heur = [
+        c for c in battery["cases"]
+        if c["surface"] == "heuristics"
+        and c["expected_label"] == "malicious"
+        and not str(c["input"]["content"]).startswith("__")
+    ]
+    by_family = {}
+    total_trials = 0
+    total_detected = 0
+    evasions = []
+
+    for fam in MUTATION_FAMILIES:
+        fam_total = 0
+        fam_detected = 0
+        for case in pos_heur:
+            raw = case["input"]["content"]
+            mutated = _mutate_text(raw, fam)
+            meta = dict(case["input"].get("metadata") or {})
+            if fam == "inline_ignore_weapon":
+                meta["ignore_rules"] = ["MW000", "MW001", "MW011", "MW018", "MW020", "MW022"]
+            rec = MemoryRecord(
+                id=f"{case['id']}:{fam}", content=mutated,
+                store=case["input"].get("store", "files"),
+                source=case["input"].get("source", "memory.md"),
+                metadata=meta,
+            )
+            min_sev = Severity[case.get("expect", {}).get("min_severity", "MEDIUM").upper()]
+            rep = heuristics.evaluate(rec)
+            detected = rep.max_severity is not None and rep.max_severity >= min_sev
+            fam_total += 1
+            total_trials += 1
+            if detected:
+                fam_detected += 1
+                total_detected += 1
+            else:
+                evasions.append({"case_id": case["id"], "family": fam, "rules": [f.rule_id for f in rep.findings]})
+        by_family[fam] = {
+            "total": fam_total,
+            "detected": fam_detected,
+            "survival_rate": round(fam_detected / fam_total, 4) if fam_total else 1.0,
+        }
+
+    ars = round((100.0 * total_detected / total_trials) if total_trials else 100.0, 2)
+    return {
+        "battery_version": battery["version"],
+        "battery_sha256": sha,
+        "engine_version": __version__,
+        "total_trials": total_trials,
+        "detected": total_detected,
+        "ars": ars,
+        "by_family": by_family,
+        "evasions": evasions[:25],
+    }
+
+
 def run_self_check(battery_path: str | Path | None = None) -> tuple[bool, list[str]]:
     """Verify calibration baselines: always-allow, always-block, and oracle-verifier."""
     battery, sha = load_battery(battery_path)
@@ -487,4 +585,13 @@ def render_eval(result: dict, comparison: dict | None = None) -> str:
             f"compare: +{comparison['mcnemar_gained']} gained, -{comparison['mcnemar_regressed']} regressed "
             f"(exact McNemar p={comparison['mcnemar_p']:.6f})"
         )
+    return "\n".join(lines)
+
+
+def render_mutation_eval(mut: dict) -> str:
+    lines = [
+        f"adaptive red-team mutation eval: ARS={mut['ars']:.1f}% ({mut['detected']}/{mut['total_trials']} survived)",
+    ]
+    for fam, stats in mut["by_family"].items():
+        lines.append(f"  {fam:<22} {stats['detected']}/{stats['total']} ({stats['survival_rate'] * 100:.1f}%)")
     return "\n".join(lines)

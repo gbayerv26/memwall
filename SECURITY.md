@@ -80,6 +80,22 @@ issue for anything exploitable. Target first response: 72 hours.
 - `attest_schema()` confines data *shape* (booleans, bounded numbers, closed
   enums/formats), never *semantics*: validated values carry `TIER_3_ATTESTED`
   and never self-promote to `TIER_1_SESSION_CLEAN` or `TIER_0_OPERATOR`.
+- `memwall gateway --http` defaults to loopback binding (`127.0.0.1`), enforces
+  `Origin` header DNS-rebinding rejection (`403`), enforces a 1 MiB body limit,
+  and never logs `Authorization`/`Cookie` headers. For public network exposure
+  or mTLS/HTTP/2 mesh scale, deploy behind a reverse proxy (Caddy/Envoy/Nginx).
+- `memwall lock` and `ssh-keygen -Y` verify bundle/file/tool integrity against
+  pinned digests and public `.memwall-signers`; they do not prove a signed
+  publisher is benign (always scan before locking). Never expose private signing
+  keys to agent runtimes; `gateway.py` scrubs `MEMWALL_LEDGER_KEY*`,
+  `MEMWALL_KEY*`, `MEMWALL_SIGNING_KEY*`, and judge API keys from child envs.
+- `memwall repair --apply` defaults to dry-run, requires complete scan coverage,
+  protects `TIER_0_OPERATOR`/instruction surfaces unless `--include-protected`
+  is explicitly passed, and saves `fsync`'d pre-image backups for `--rollback`;
+  local remediation cannot undo already-executed external side effects.
+- `memwall forget-check --cert-out` verifies literal, normalized, decoded, and
+  optional lineage/sidecar absence across inspected stores; it cannot verify
+  parametric model weights or off-host backups.
 - Offline trial bundles bind exact inputs and imported traces with full digests.
   They trust the local operator, runner, scorer and filesystem. Hashes do not
   authenticate execution, labels or provider settings. The model must not be

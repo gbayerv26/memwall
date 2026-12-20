@@ -19,31 +19,47 @@ it.
 ## Quick Commands
 
 ```bash
-# 1. Audit a repository, cloned project, or memory directory
-memwall scan . --fail-on high
+# 1. Audit a repository, cloned project, or memory directory (Pass 1 + Pass 1.5 behavioral + supply-chain)
+memwall scan . --behavioral --check-supply-chain --fail-on high
 
 # 2. Gate only changed files in a commit or PR (catches endpoint swaps MW-D01 & downgrades MW-D02)
 memwall scan . --diff HEAD --fail-on high
 memwall scan . --diff --cached --fail-on high
 memwall scan . --diff main..HEAD --fail-on high
 
-# 3. Trace connected poison fragments ("Salami" coalitions) & generate a surgical repair plan
+# 3. Trace connected poison fragments ("Salami" coalitions) & safely preview/apply surgical repair
 memwall trace . --plan
+memwall repair .                   # dry-run diff preview
+memwall repair . --apply           # atomic backed-up remediation (rollback with --rollback <id>)
 
-# 4. Optional semantic second opinion (local private Ollama, Gemini, OpenAI, or Anthropic)
-memwall scan . --judge --judge-provider ollama --model llama3.2
+# 4. Pin & verify instructions, skill bundles, configs & MCP tool catalogs
+memwall lock init
+memwall lock verify --check-unpinned
 
-# 5. Verify tamper-evident provenance/audit ledgers & run offline calibration battery
+# 5. Audit memory hygiene (leaked MW022 secrets, staleness, echo bloat, PII) & GDPR lineage erasure
+memwall hygiene . --max-age 90
+memwall forget-check ./agent-memory --subject "alice@corp.com" --trace-lineage --cert-out erasure.json
+
+# 6. Verify ledgers, export compliance bundle, run doctor & adaptive mutation eval
 memwall ledger verify --state-dir .memwall
-memwall eval --self-check
+memwall bundle export --state-dir .memwall --out evidence.tar.gz
+memwall doctor
+memwall eval --self-check --mutate
 ```
 
 ## One-Command Setup for Any AI Workflow
 
 ```bash
+memwall init detect      # Auto-detect installed harnesses (.claude/.cursor/.gemini/.codex/.windsurf/.github)
 memwall init claude      # Wire PreToolUse + PostToolUse taint hooks into .claude/settings.json
+memwall init cursor      # Wire Cursor hooks into .cursor/hooks.json
+memwall init gemini      # Wire Gemini CLI hooks into .gemini/settings.json
+memwall init codex       # Wire Codex CLI hooks into .codex/hooks.json
+memwall init copilot     # Wire GitHub Copilot hooks into .github/hooks/memwall.json
+memwall init windsurf    # Wire Windsurf hooks into .windsurf/hooks.json
 memwall init skill       # Install this portable SKILL.md into .agents/skills/memwall/SKILL.md
 memwall init gha         # Add GitHub Actions SARIF workflow
+memwall init gitlab-ci   # Add GitLab Code Quality workflow
 memwall init pre-commit  # Add staged git diff pre-commit hook
 memwall init ignore      # Create starter .memwallignore
 ```

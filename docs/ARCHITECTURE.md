@@ -1,8 +1,8 @@
-# Memwall Architecture & Engineering Foundations (`v0.10.0`)
+# Memwall Architecture & Engineering Foundations (`v0.11.0`)
 
-Memwall is a **zero-dependency, pure Python 3.9+ standard-library** security engine that audits and mediates persistent AI agent memory, instruction files, skills, agent settings, and MCP tool surfaces across the full **Write → Persist → Retrieve → Evolve** lifecycle.
+Memwall is a **zero-dependency, pure Python 3.9+ standard-library** security engine that audits, mediates, locks, and repairs persistent AI agent memory, instruction files, skills, agent settings, multi-agent channels, and local/remote MCP tool surfaces across the full **Write -> Persist -> Retrieve -> Evolve** lifecycle.
 
-This document explains the **engineering design**, **mathematical/cryptographic primitives**, **2025–2026 research basis**, and **explicit threat-model boundaries** behind Memwall `v0.10.0`.
+This document explains the **engineering design**, **mathematical/cryptographic primitives**, **2025-2026 research basis**, and **explicit threat-model boundaries** behind Memwall `v0.11.0`.
 
 ---
 
@@ -116,6 +116,14 @@ flowchart TD
 - **Negation-Aware Precision:** `MW004` ignores explicit prohibition clauses (`"must not"`, `"never"`), `MW015` allowlists clean static CI badges, and `MW021` targets explicit oversight-loosening directives (`--no-verify`, `"proceed without approval"`).
 - **Deterministic Offline Evaluation (`memwall eval --self-check`):** Pinned immutable `memwall/benchmarks/battery_v1.json` (73 scenarios across 8 categories, split `regression` vs `held_out`), computing Precision, Recall, Specificity, FPR, Wilson 95% CIs, exact two-sided McNemar `--compare`, AgentOrdeal severity-weighted security score & benign usefulness grade caps, and 3 reference calibration baselines (`always-allow`, `always-block`, `oracle-verifier`).
 
+### Pillar E - Formation/Retrieval Firewall, Multi-Agent IFC, Supply-Chain Lockfiles & Safe Auto-Repair (`v0.11.0`)
+*Modules: `memwall/retrieval_fw.py`, `memwall/multiagent.py`, `memwall/http_gateway.py`, `memwall/lockfile.py`, `memwall/signing.py`, `memwall/repair.py`, `memwall/hygiene.py`, `memwall/telemetry.py`, `memwall/doctor.py`, `memwall/adapters/agent_stores.py`*
+
+- **Pass 1.5 Behavioral & Retrieval Firewall (`retrieval_fw.py`):** Zero-dependency (<0.5 ms) behavioral anomalies (`MW-B01..B04` targeting MemMorph, MemoryGraft, GCG suffixes, and Ambient Authority), consolidation lineage DAG (`tier_meet` + deterministic SHA-256 claim envelopes), functional memory partitioning (`MW-T03`), CRT deterministic conflict resolution (`MW-D03`), hard pre-ranking scope filtering, pure-stdlib Okapi BM25 lexical sanity check (`MW-R01`), adaptive `envelope`/`datamark` spotlighting, and local SLM `--judge-mode classifier` HTTP integration.
+- **Multi-Agent IFC & Streamable HTTP MCP (`http_gateway.py`, `multiagent.py`):** Pure-stdlib `ThreadingHTTPServer` Streamable HTTP/SSE proxy with `Origin` DNS-rebinding rejection (`403`), per-`Mcp-Session-Id` isolation, `HttpMiniClient`, signed portable `memwall.provenance-envelope.v1` (`MW-A03`), multi-CaMeL dual-channel control blocking (`MW-A02`), A2A Agent Card pinning (`MW-A01`), Two-Zone shared memory independent K-of-N clean quorum & epistemic TTL, and contagion circuit breaker (`MW-C02`).
+- **Cryptographic Lockfiles, OS Signing & Compliance (`lockfile.py`, `signing.py`, `ledger.py`):** Git-tracked `memwall.lock` pinning instructions, SBA-aligned `memwall-dir-v1` skill bundles, configs, and MCP tool catalogs + RFC 6962 `tools_merkle_root` (`MW-S01`/`MW-S02`), OS-native OpenSSH `ssh-keygen -Y` Ed25519/FIDO2 signing, RFC 6962 inclusion & consistency proofs (`ledger prove`), Git-note Merkle anchoring, and offline `memwall bundle export|verify` compliance packs (EU AI Act Art. 12/14, NIST AI 600-1, OWASP ASI06/ASI07).
+- **Safe Surgical Auto-Repair, 2026 Stores, Hygiene & OTel (`repair.py`, `hygiene.py`, `forget.py`, `telemetry.py`):** Dry-run-by-default atomic `memwall repair --apply|--rollback` with pre-image backups, protected-surface tombstones, and mandatory post-repair verification; LangGraph `SqliteSaver` MsgPack BLOB extraction, ChromaDB, Letta `.af`, Zep/Graphiti, and `--format stream` JSONL; `MW022` secret-in-memory + `memwall hygiene`; 4-layer lineage `forget-check` with privacy-preserving salted erasure receipts; `memwall doctor`; and pure-stdlib OpenTelemetry GenAI OTLP/HTTP + HMAC webhooks.
+
 ---
 
 ## 4. Honest Boundaries (What Memwall Cannot Solve Statically)
@@ -142,3 +150,18 @@ flowchart TD
 - Pan et al. (2026), *MemForm: Memory Formation Poisoning* - https://arxiv.org/abs/2610.14431v2
 - *AgentOrdeal* (2026) - https://arxiv.org/abs/2612.25601v1
 - *Indirect Prompt Injections: Are Firewalls All You Need?* (2025/2026) - https://arxiv.org/abs/2510.05244v2
+- Peters-Gill et al. (2026), *Can CaMeLs Talk? Securing Multi-Agent Systems Against Indirect Prompt Injection* - https://arxiv.org/abs/2610.05640
+- El Yagoubi et al. (2026), *Learned Behavior as Ambient Authority* - https://arxiv.org/abs/2612.07857v2
+- Srivastava & He (2025), *MemoryGraft* - https://arxiv.org/abs/2512.16962v1
+- Zhang et al. (2026), *MemMorph* - https://arxiv.org/abs/2605.26154v1
+- Ha et al. (2026), *MemGuard: Preventing Memory Contamination* - https://arxiv.org/abs/2605.28009v2
+- Jlassi et al. (2026), *Deterministic Conflict Resolution for Shared Memory (CRT)* - https://arxiv.org/abs/2611.41382v1
+- Thornton (2026), *Semantic Chameleon* - https://arxiv.org/abs/2603.18034v1
+- Ahn & Chang (2026), *Insider Memory Poisoning in Multi-Agent Systems (MIMPA)* - https://arxiv.org/abs/2611.31307v1
+- Rashid & Siddique (2026), *AGENTGUARD* - https://arxiv.org/abs/2612.17184
+- Liu et al. (2026), *ShareLock: Stealthy Multi-Tool Threshold Poisoning Against MCP* - https://arxiv.org/abs/2606.27027v1
+- Sambrook & Sovio (2026), *Hardware Keystores for AI Agent Signing Workflows* - https://arxiv.org/abs/2608.06130v2
+- Nasr, Carlini et al. (2025), *The Attacker Moves Second* - https://arxiv.org/abs/2510.09023v1
+- Zhang et al. (2026), *MemCut* - https://arxiv.org/abs/2610.21405
+- Ameur et al. (2026), *Forget the Lineage* - https://arxiv.org/abs/2611.18133
+- *Skill Bundle Attestation (SBA) Specification v1.0.0* (2026) - https://doi.org/10.5281/zenodo.18485740

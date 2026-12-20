@@ -7,7 +7,7 @@ import sqlite3
 import sys
 from functools import partial
 
-from . import agent_settings, files, generic_json, mcp_config, mcp_memory, mem0_export, sqlite_store
+from . import agent_settings, agent_stores, files, generic_json, mcp_config, mcp_memory, mem0_export, sqlite_store
 from .coverage import Coverage
 from .. import policy as policy_mod
 
@@ -19,6 +19,9 @@ ADAPTERS = {
     "mem0": mem0_export.load,
     "json": generic_json.load,
     "sqlite": sqlite_store.load,
+    "letta-af": agent_stores.load_letta_af,
+    "graphiti": agent_stores.load_graphiti,
+    "stream": agent_stores.load_stream,
 }
 
 SKIP_DIRS = {
@@ -43,7 +46,7 @@ KNOWN_NAMES = {
     "memory.json", "memory.jsonl", ".mcp.json", "mcp.json", "openclaw.json",
 }
 DB_EXTS = {".db", ".sqlite", ".sqlite3"}
-EXTS = {".md", ".mdc", ".txt", ".json", ".jsonl"} | DB_EXTS
+EXTS = {".md", ".mdc", ".txt", ".json", ".jsonl", ".af"} | DB_EXTS
 MAX_WALK_FILE_BYTES = 5 * 1024 * 1024
 MAX_SKILL_SCRIPT_BYTES = 256 * 1024
 
@@ -115,6 +118,8 @@ def detect_format(path: str, *, strict=False) -> str:
         return "sqlite"
     base = os.path.basename(path).lower()
     ext = os.path.splitext(path)[1].lower()
+    if ext == ".af":
+        return "letta-af"
     if ext == ".jsonl":
         return "mcp"
     if ext == ".toml" and _is_agent_config_file(path):
@@ -150,6 +155,10 @@ def detect_format(path: str, *, strict=False) -> str:
                     return "mcp-config"
                 if any(k in parsed for k in _AGENT_SETTING_KEYS):
                     return "agent-settings"
+                if "memory_blocks" in parsed or ("core_memory" in parsed and "system" in parsed):
+                    return "letta-af"
+                if ("nodes" in parsed and "edges" in parsed) and isinstance(parsed.get("edges"), list):
+                    return "graphiti"
                 if "results" in parsed and _looks_like_mem0_results(parsed.get("results")):
                     return "mem0"
                 if "memories" in parsed and _looks_like_mem0_results(parsed.get("memories")):
@@ -244,6 +253,8 @@ def _load_file(path, fmt, coverage=None):
 def _load(path, fmt, coverage=None, *, ignore_patterns=None, use_ignore: bool = True):
     if fmt != "auto":
         return _load_file(path, fmt, coverage)
+    if path == "-":
+        return _load_file(path, "stream", coverage)
     if os.path.isdir(path):
         records = []
         patterns = list(ignore_patterns) if ignore_patterns is not None else (

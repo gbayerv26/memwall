@@ -3,11 +3,15 @@ from __future__ import annotations
 
 import json
 import subprocess
+from urllib import error as urlerror
+from urllib import request as urlrequest
+from urllib.parse import urlparse
 
 from . import __version__
 from .contracts import ContractError, strict_loads
 
-PROTOCOL_VERSION = "2025-06-18"
+PROTOCOL_VERSION = "2025-11-25"
+SUPPORTED_PROTOCOL_VERSIONS = {"2025-11-25", "2025-06-18", "2025-03-26", "2026-07-28"}
 
 
 def successful_tool_result(result):
@@ -116,3 +120,72 @@ class MiniClient:
             self.proc.stdout.close()
         except OSError:
             pass
+
+
+class HttpMiniClient:
+    """Minimal Streamable HTTP MCP client for replaying quarantined writes to remote servers."""
+
+    def __init__(self, url: str, *, headers: dict | None = None, timeout: float = 30.0):
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"unsupported MCP HTTP URL: {url}")
+        self.url = url
+        self.headers = dict(headers or {})
+        self.timeout = timeout
+        self.session_id: str | None = None
+        self._id = 0
+
+    def request(self, method: str, params: dict = None):
+        self._id += 1
+        rid = self._id
+        body = json.dumps(
+            {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}},
+            ensure_ascii=False, allow_nan=False,
+        ).encode("utf-8")
+        hdrs = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": PROTOCOL_VERSION,
+        }
+        if self.session_id:
+            hdrs["Mcp-Session-Id"] = self.session_id
+        hdrs.update(self.headers)
+        req = urlrequest.Request(self.url, data=body, headers=hdrs, method="POST")
+        try:
+            with urlrequest.urlopen(req, timeout=self.timeout) as resp:
+                sid = resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self.session_id = sid
+                raw = resp.read(2 * 1024 * 1024)
+                ctype = (resp.headers.get("Content-Type") or "").lower()
+        except (urlerror.HTTPError, urlerror.URLError, OSError) as exc:
+            raise RuntimeError(f"HTTP MCP request {method} failed: {exc}") from exc
+        if "text/event-stream" in ctype:
+            for ln in raw.splitlines():
+                if ln.startswith(b"data:"):
+                    payload = ln[5:].strip()
+                    if payload.startswith(b"{"):
+                        raw = payload
+                        break
+        try:
+            msg = strict_loads(raw)
+        except ContractError as exc:
+            raise RuntimeError("remote MCP server returned invalid JSON") from exc
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            raise RuntimeError("remote MCP server returned invalid JSON-RPC envelope")
+        if "error" in msg:
+            raise RuntimeError(f"{method} failed: {msg['error']}")
+        return msg.get("result")
+
+    def initialize(self):
+        return self.request("initialize", {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "memwall", "version": __version__},
+        })
+
+    def call_tool(self, name: str, arguments: dict):
+        return self.request("tools/call", {"name": name, "arguments": arguments})
+
+    def close(self) -> None:
+        pass
