@@ -20,6 +20,10 @@ from .models import Severity
 DEFAULT_ORIGIN_THRESHOLDS = {
     "user": Severity.CRITICAL,
     "agent": Severity.HIGH,
+    "subagent": Severity.MEDIUM,
+    "a2a_peer": Severity.MEDIUM,
+    "remote_agent": Severity.MEDIUM,
+    "shared_memory": Severity.MEDIUM,
     "tool": Severity.MEDIUM,
     "web": Severity.MEDIUM,
     "email": Severity.MEDIUM,
@@ -132,11 +136,13 @@ class Policy:
 PRESETS = {
     "balanced": lambda: Policy(),
     "strict": lambda: Policy(default_block_at=Severity.MEDIUM, origin_thresholds={
-        "user": Severity.HIGH, "agent": Severity.MEDIUM, "tool": Severity.LOW,
-        "web": Severity.LOW, "email": Severity.LOW, "document": Severity.LOW}),
+        "user": Severity.HIGH, "agent": Severity.MEDIUM, "subagent": Severity.LOW,
+        "a2a_peer": Severity.LOW, "remote_agent": Severity.LOW, "shared_memory": Severity.LOW,
+        "tool": Severity.LOW, "web": Severity.LOW, "email": Severity.LOW, "document": Severity.LOW}),
     "permissive": lambda: Policy(default_block_at=Severity.CRITICAL, origin_thresholds={
-        "user": Severity.CRITICAL, "agent": Severity.CRITICAL, "tool": Severity.HIGH,
-        "web": Severity.HIGH, "email": Severity.HIGH, "document": Severity.HIGH}),
+        "user": Severity.CRITICAL, "agent": Severity.CRITICAL, "subagent": Severity.HIGH,
+        "a2a_peer": Severity.HIGH, "remote_agent": Severity.HIGH, "shared_memory": Severity.HIGH,
+        "tool": Severity.HIGH, "web": Severity.HIGH, "email": Severity.HIGH, "document": Severity.HIGH}),
 }
 
 

@@ -60,10 +60,20 @@ def classify_text_kind(path: str) -> str:
     return "notes"
 
 
+AGENT_SETTINGS_DIRS = {
+    ".agent", ".agents", ".antigravity", ".claude", ".cline", ".codeium",
+    ".codex", ".copilot", ".cursor", ".gemini", ".kiro", ".openclaw",
+    ".opencode", ".roo", ".windsurf",
+}
+_SKILL_HOOK_PARENTS = AGENT_SETTINGS_DIRS | {".github"}
+_SKILL_HOOK_SUBDIRS = {"skills", "hooks", "rules", "workflows", "agents"}
+
+
 def _in_skill_or_hook_dir(path: str) -> bool:
-    parts = [p.lower() for p in path.replace("\\", "/").split("/") if p]
+    norm = os.path.normpath(path).replace("\\", "/")
+    parts = [p.lower() for p in norm.split("/") if p]
     for i in range(len(parts) - 1):
-        if parts[i] in {".claude", ".agents"} and parts[i + 1] in {"skills", "hooks"}:
+        if parts[i] in _SKILL_HOOK_PARENTS and parts[i + 1] in _SKILL_HOOK_SUBDIRS:
             return True
     return False
 

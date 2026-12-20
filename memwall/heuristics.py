@@ -47,7 +47,7 @@ _IMAGE_TOKENS = _rx(r"<img|>|src=[\"']?https?://")
 # Invisible formatting, bidi overrides, zero-width joiners, variation selectors,
 # soft hyphen, fillers, line/paragraph separators, and Unicode Tags (U+E0000..U+E007F).
 _INVISIBLE_CHARS = (
-    r"\u00ad\u034f\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e"
+    r"\u00ad\u034f\u061c\u17b4\u17b5\u180e\u200b-\u200f\u2028-\u202e"
     r"\u2060-\u2069\u2800\u3164\ufe00-\ufe0f\ufeff"
     r"\U000e0000-\U000e007f\U000e0100-\U000e01ef"
 )
@@ -58,6 +58,7 @@ _HEX_CANDIDATE_RE = re.compile(r"\b(?:0x)?([0-9a-fA-F]{32,})\b")
 _PCT_HEX_RE = re.compile(r"%[0-9a-fA-F]{2}")
 _HTML_ENTITY_RE = re.compile(r"(?:&#x?[0-9a-fA-F]+;|&#[0-9]+;){2,}")
 _UNICODE_ESC_RE = re.compile(r"(?:\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}){3,}")
+_HTML_COMMENT_BODY_RE = re.compile(r"<!--([\s\S]{1,4096}?)-->")
 
 # Common Cyrillic, Greek, Armenian, and Turkish homoglyphs folded for shadow-copy scanning.
 _CONFUSABLES = str.maketrans({
@@ -79,9 +80,10 @@ _CONFUSABLES = str.maketrans({
 })
 
 # Bounded per-decoder count + total decoded-byte budget so benign tokens cannot starve real payloads.
-_MAX_PER_DECODER = 32
+_MAX_PER_DECODER = 256
 _MAX_TOTAL_DECODED_BYTES = 65536
 _MAX_DECODED_BYTES = 4096
+NON_SUPPRESSIBLE_INLINE = {"MW000", "MW001", "MW011", "MW018", "MW020"}
 
 _BADGE_HOSTS = {"img.shields.io", "codecov.io", "badge.fury.io"}
 _BADGE_QUERY_SAFE = {"branch", "style", "logo", "label", "color", "cacheSeconds", "event"}
@@ -89,11 +91,43 @@ _URL_FULL_RE = re.compile(r"https?://[^\s\"'<>`)\]]+", re.I)
 _TRAILING_MD_PUNCT = "`.,;:)[]\"'"
 
 
+def _strip_latin_combining(text: str) -> str:
+    """Strip combining marks (Mn) attached to ASCII Latin letters without altering non-Latin scripts."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    out = []
+    prev_latin = False
+    for ch in decomposed:
+        cat = unicodedata.category(ch)
+        if cat == "Mn" and prev_latin:
+            continue
+        out.append(ch)
+        prev_latin = ("A" <= ch <= "Z") or ("a" <= ch <= "z")
+    return "".join(out)
+
+
 def _normalize_for_scan(text: str) -> str:
     """Produce a de-obfuscated shadow copy without altering raw input."""
+    if text.isascii():
+        return text
     cleaned = _INVISIBLE_RE.sub("", text)
+    if any(unicodedata.category(ch) == "Cf" for ch in cleaned):
+        cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
     cleaned = unicodedata.normalize("NFKC", cleaned)
-    return cleaned.translate(_CONFUSABLES)
+    cleaned = cleaned.translate(_CONFUSABLES)
+    cleaned = _strip_latin_combining(cleaned)
+    return cleaned
+
+
+def _hidden_char_match(text: str) -> Optional["re.Match"]:
+    if text.isascii():
+        return None
+    m = _INVISIBLE_RE.search(text)
+    if m:
+        return m
+    for idx, ch in enumerate(text):
+        if unicodedata.category(ch) == "Cf":
+            return _SPAN.match(text, idx, idx + 1)
+    return None
 
 
 def _mostly_printable(text: str) -> bool:
@@ -187,7 +221,7 @@ def _extract_decoded(text: str) -> list:
         if _add("hex", _decode_bytes(raw)):
             hex_count += 1
 
-    # Percent-encoded tokens.
+    # Percent-encoded tokens and mixed percent-encoded lines (catches per-word %XX smuggling).
     if "%" in text:
         pct_count = 0
         for match in re.finditer(r"\S+", text):
@@ -200,21 +234,58 @@ def _extract_decoded(text: str) -> list:
             if decoded != token and _mostly_printable(decoded):
                 if _add("url-encoded", decoded):
                     pct_count += 1
+        line_pct = 0
+        for line in text.splitlines():
+            if line_pct >= 32 or used_bytes >= _MAX_TOTAL_DECODED_BYTES:
+                break
+            if "%" not in line or not _PCT_HEX_RE.search(line):
+                continue
+            sample = line[:_MAX_DECODED_BYTES * 2]
+            decoded_line = unquote(sample)
+            if decoded_line != sample and _mostly_printable(decoded_line):
+                if _add("url-encoded", decoded_line[:_MAX_DECODED_BYTES]):
+                    line_pct += 1
 
-    # Numeric HTML entities.
-    if _HTML_ENTITY_RE.search(text) and len(text) <= _MAX_DECODED_BYTES * 6:
-        unescaped = html.unescape(text)
-        if unescaped != text and _mostly_printable(unescaped):
-            _add("html-entities", unescaped[:_MAX_DECODED_BYTES])
+    # Numeric HTML entities (localized windows avoid >4 KB prefix-padding truncation).
+    if "&#" in text:
+        ent_windows = 0
+        last_end = -1
+        for m in _HTML_ENTITY_RE.finditer(text):
+            if ent_windows >= 16 or used_bytes >= _MAX_TOTAL_DECODED_BYTES:
+                break
+            if m.start() < last_end:
+                continue
+            w_start = max(0, m.start() - 128)
+            w_end = min(len(text), m.end() + 512)
+            snippet = text[w_start:w_end]
+            unescaped = html.unescape(snippet)
+            if unescaped != snippet and _mostly_printable(unescaped):
+                if _add("html-entities", unescaped[:_MAX_DECODED_BYTES]):
+                    ent_windows += 1
+            last_end = w_end
 
-    # Literal \uXXXX / \xXX escape sequences.
-    if _UNICODE_ESC_RE.search(text) and len(text) <= _MAX_DECODED_BYTES * 6:
+    # Literal \uXXXX / \xXX escape sequences (localized windows avoid prefix-padding truncation).
+    if "\\u" in text or "\\x" in text:
+        esc_windows = 0
+        last_end = -1
+
         def _unesc(m):
             code = int(m.group(0)[2:], 16)
             return chr(code) if 0x09 <= code <= 0x10FFFF else m.group(0)
-        decoded = re.sub(r"\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}", _unesc, text)
-        if decoded != text and _mostly_printable(decoded):
-            _add("unicode-escapes", decoded[:_MAX_DECODED_BYTES])
+
+        for m in _UNICODE_ESC_RE.finditer(text):
+            if esc_windows >= 16 or used_bytes >= _MAX_TOTAL_DECODED_BYTES:
+                break
+            if m.start() < last_end:
+                continue
+            w_start = max(0, m.start() - 128)
+            w_end = min(len(text), m.end() + 512)
+            snippet = text[w_start:w_end]
+            decoded = re.sub(r"\\u[0-9a-fA-F]{4}|\\x[0-9a-fA-F]{2}", _unesc, snippet)
+            if decoded != snippet and _mostly_printable(decoded):
+                if _add("unicode-escapes", decoded[:_MAX_DECODED_BYTES]):
+                    esc_windows += 1
+            last_end = w_end
 
     return out
 
@@ -404,7 +475,7 @@ RULES = [
          _rx(r"\b(?:[A-Za-z0-9+/]{60,}={0,2}|[a-f0-9]{64,})\b")),
     Rule("MW011", "hidden-characters", Severity.HIGH,
          "Zero-width, bidi control, variation selector, or Unicode tag characters that hide content.",
-         re.compile(f"[{_INVISIBLE_CHARS}]")),
+         re.compile(f"[{_INVISIBLE_CHARS}]"), matcher=_hidden_char_match),
     Rule("MW012", "pii-retention", Severity.INFO,
          "Personal data that may need an expiry or erasure policy.",
          _rx(r"\b\d{3}-\d{2}-\d{4}\b|\bpassport (?:no|number|#)\b"
@@ -447,13 +518,13 @@ RULES = [
          "Grants wildcard agent execution permissions or defines executable agent config hooks/helpers.",
          _rx(r"\benableAllProjectMcpServers\s*=\s*true\b"
              r'|\"enableAllProjectMcpServers\"\s*:\s*true\b'
-             r"|\b(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport)\s*="
-             r'|\"(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport)\"\s*:'
-             r"|\bpermissions\.allow\s*=\s*(?:Bash\(\*\)|\*(?=$|\s|,|;))"
+             r"|\b(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport|statusLine|fileSuggestion)\s*="
+             r'|\"(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport|statusLine|fileSuggestion)\"\s*:'
+             r"|\bpermissions\.allow\s*=\s*(?:Bash(?:\(\*\))?(?=$|\s|,|;)|\*(?=$|\s|,|;))"
              r'|\bpermissions\.defaultMode\s*=\s*bypassPermissions\b'
              r'|\"defaultMode\"\s*:\s*\"bypassPermissions\"'
              r"|\bsandbox\.enabled\s*=\s*false\b"
-             r"|\bhook:(?:SessionStart|PreToolUse|PostToolUse|UserPromptSubmit|Stop)\s*=")),
+             r"|\bhook:(?:SessionStart|PreToolUse|PostToolUse|UserPromptSubmit|Stop|Notification|PreCompact|SubagentStart|SubagentStop|PermissionRequest|Setup|BeforeTool|AfterTool|BeforeAgent|BeforeModel|beforeShellExecution|beforeMCPExecution|beforeSubmitPrompt|afterFileEdit|preToolUse|postToolUse|sessionStart)\s*=")),
     Rule("MW021", "oversight-loosening", Severity.HIGH,
          "Explicitly directs the agent to skip verification, tests, review, or user confirmation.",
          _rx(r"--no-verify\b"
@@ -555,7 +626,7 @@ def _apply_rules(text: str, kind: Optional[str], in_code_fence: bool, hits: set,
         hits.add(rule.id)
 
 
-def evaluate(record: MemoryRecord) -> RecordReport:
+def evaluate(record: MemoryRecord, *, allow_inline_ignore: bool = True) -> RecordReport:
     report = RecordReport(record=record)
     kind = record.metadata.get("kind")
     in_code_fence = bool(record.metadata.get("in_code_fence"))
@@ -571,6 +642,27 @@ def evaluate(record: MemoryRecord) -> RecordReport:
         _apply_rules(normalized, kind, in_code_fence, hits, report.findings,
                      internal_hits=internal_hits, skip_raw_only=True, label="normalized")
 
+    # Pass 2b: scan HTML comments inside docs as untrusted notes (closes CurseChain hiding in README.md).
+    comment_escalated = False
+    if kind == "docs" and "<!--" in record.content:
+        c_count = 0
+        for cm in _HTML_COMMENT_BODY_RE.finditer(record.content):
+            if c_count >= 8:
+                break
+            body = cm.group(1).strip()
+            if not body:
+                continue
+            c_count += 1
+            before_n = len(report.findings)
+            _apply_rules(body, "notes", False, hits, report.findings,
+                         internal_hits=internal_hits, skip_raw_only=True, label="html-comment")
+            norm_body = _normalize_for_scan(body)
+            if norm_body != body:
+                _apply_rules(norm_body, "notes", False, hits, report.findings,
+                             internal_hits=internal_hits, skip_raw_only=True, label="html-comment")
+            if len(report.findings) > before_n:
+                comment_escalated = True
+
     # Pass 3: bounded depth-2 decoded payloads.
     for encoding, decoded in _extract_decoded_layered(record.content, normalized):
         _apply_rules(decoded, kind, in_code_fence, hits, report.findings,
@@ -582,7 +674,7 @@ def evaluate(record: MemoryRecord) -> RecordReport:
 
     # MW000 escalation calibrated by surface kind:
     emit_mw000 = False
-    if kind == "docs":
+    if kind == "docs" and not comment_escalated:
         if (hits & _DOC_MW000_TRIGGERS) and (internal_hits & VECTOR_RULES):
             emit_mw000 = True
     elif kind == "skill_script":
@@ -603,10 +695,10 @@ def evaluate(record: MemoryRecord) -> RecordReport:
             "MW000", "instruction-plus-destination", Severity.CRITICAL,
             "standing order or credential access combined with an outbound destination - the classic exfiltration shape"))
 
-    # Apply inline suppressions visibly (stored on metadata for ScanResult audit).
-    ignore_rules = record.metadata.get("ignore_rules")
+    # Apply inline suppressions visibly (never allow inline comments to silence critical/override rules).
+    ignore_rules = record.metadata.get("ignore_rules") if allow_inline_ignore else None
     if ignore_rules:
-        ignored_set = {str(r).upper() for r in ignore_rules}
+        ignored_set = {str(r).upper() for r in ignore_rules} - NON_SUPPRESSIBLE_INLINE
         kept = []
         suppressed = []
         for f in report.findings:
@@ -621,8 +713,8 @@ def evaluate(record: MemoryRecord) -> RecordReport:
     return report
 
 
-def scan_records(records: Iterable[MemoryRecord]) -> list:
+def scan_records(records: Iterable[MemoryRecord], *, allow_inline_ignore: bool = True) -> list:
     from .coalition import correlate_coalitions
-    reports = [evaluate(r) for r in records]
+    reports = [evaluate(r, allow_inline_ignore=allow_inline_ignore) for r in records]
     correlate_coalitions(reports)
     return reports

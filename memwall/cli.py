@@ -66,6 +66,10 @@ def main(argv=None) -> int:
                         help="write a SARIF report (GitHub code scanning / dashboards)")
     scan_p.add_argument("--html", dest="html_out", metavar="PATH",
                         help="write a standalone HTML report")
+    scan_p.add_argument("--gha-annotations", action="store_true",
+                        help="emit GitHub Actions inline workflow annotations to stdout")
+    scan_p.add_argument("--gitlab-codequality", dest="gitlab_out", metavar="PATH",
+                        help="write a GitLab Code Quality JSON report")
     scan_p.add_argument("--fail-on", choices=["info", "low", "medium", "high", "critical"], default="high",
                         help="exit 1 if any finding is at or above this severity (CI gate)")
     scan_p.add_argument("--baseline", metavar="PATH",
@@ -74,6 +78,8 @@ def main(argv=None) -> int:
                         help="write current findings to --baseline and exit 0")
     scan_p.add_argument("--no-ignore", action="store_true",
                         help="ignore .memwallignore patterns when walking directories")
+    scan_p.add_argument("--no-inline-ignore", action="store_true",
+                        help="disable inline <!-- memwall: ignore ... --> suppressions (strict CI)")
     scan_p.add_argument("-q", "--quiet", action="store_true",
                         help="print only the summary lines")
 
@@ -96,11 +102,27 @@ def main(argv=None) -> int:
     la_p.add_argument("--state-dir", default=".memwall")
     la_p.add_argument("--stream", choices=["provenance", "events"], default="provenance")
     la_p.add_argument("--out", required=True, metavar="PATH", help="output anchor JSON path")
+    lp_p = ledger_sub.add_parser("prove", help="generate an RFC 6962 Merkle inclusion proof receipt for one row")
+    lp_p.add_argument("--state-dir", default=".memwall")
+    lp_p.add_argument("--stream", choices=["provenance", "events"], default="provenance")
+    lp_p.add_argument("--seq", type=int, required=True, help="0-based ledger sequence number")
+    lp_p.add_argument("--out", required=True, metavar="PATH", help="output proof receipt JSON path")
+    lvp_p = ledger_sub.add_parser("verify-proof", help="verify a Merkle inclusion proof receipt offline")
+    lvp_p.add_argument("proof", metavar="PATH", help="proof receipt JSON path")
+    lvp_p.add_argument("--anchor", default=None, metavar="PATH", help="optional detached anchor JSON")
 
     init_p = sub.add_parser("init", help="scaffold Memwall hooks, portable AI skill, CI workflow, pre-commit, or .memwallignore")
-    init_p.add_argument("target", choices=["claude", "skill", "gha", "pre-commit", "ignore"])
+    init_p.add_argument("target", choices=[
+        "claude", "cursor", "gemini", "codex", "copilot", "windsurf",
+        "skill", "gha", "gitlab-ci", "pre-commit", "ignore",
+    ])
     init_p.add_argument("--dry-run", action="store_true", help="preview changes without writing files")
     init_p.add_argument("--force", action="store_true", help="overwrite existing files or duplicate hooks")
+
+    doc_p = sub.add_parser("doctor", help="inspect ledger integrity, quarantine health, and wired agent hooks")
+    doc_p.add_argument("--path", default=".", help="project root directory")
+    doc_p.add_argument("--state-dir", default=".memwall", help="sidecar state directory")
+    doc_p.add_argument("--json", dest="json_out", action="store_true", help="print JSON output")
 
     eval_p = sub.add_parser("eval", help="run deterministic offline evaluation battery")
     eval_p.add_argument("--battery", default=None, metavar="PATH", help="optional alternate battery JSON")
@@ -114,6 +136,8 @@ def main(argv=None) -> int:
     hook_p.add_argument("--state-dir", default=".memwall", help="where to keep session taint, provenance, and event logs")
     hook_p.add_argument("--block-at", choices=["low", "medium", "high", "critical"], default="high",
                         help="block writes with findings at or above this severity (exit 2)")
+    hook_p.add_argument("--protocol", choices=["auto", "claude", "cursor", "gemini", "codex", "copilot", "windsurf"],
+                        default="auto", help="hook stdin/stdout protocol adapter (default: auto)")
     hook_p.add_argument("--judge-tainted", action="store_true",
                         help="screen unflagged writes from tainted sessions with the semantic judge")
     hook_p.add_argument("--judge-provider", choices=["auto", *judge_mod.PROVIDERS], default=None,
@@ -154,6 +178,8 @@ def main(argv=None) -> int:
                       help="also screen unflagged writes from non-user origins with the semantic judge")
     gw_p.add_argument("--pin-tools", action="store_true",
                       help="pin MCP tools/list schemas and descriptions to block stale-authority drift (MW-P01)")
+    gw_p.add_argument("--pin-tools-strict", action="store_true",
+                      help="refuse unpinned MCP tools in tools/list instead of trust-on-first-use")
     gw_p.add_argument("--annotate-reads", action="store_true",
                       help="annotate retrieved memories written under untrusted origins with provenance markers")
     gw_p.add_argument("--judge-provider", choices=["auto", *judge_mod.PROVIDERS], default=None,
@@ -230,6 +256,8 @@ def main(argv=None) -> int:
         return _cmd_ledger(args)
     if args.command == "init":
         return _cmd_init(args)
+    if args.command == "doctor":
+        return _cmd_doctor(args)
     if args.command == "eval":
         return _cmd_eval(args)
     if args.command == "hook":
@@ -300,7 +328,9 @@ def _cmd_scan(args) -> int:
         records, coverage = adapters.load_with_coverage(
             args.path, args.format, use_ignore=not getattr(args, "no_ignore", False)
         )
-        reports = heuristics.scan_records(records)
+        reports = heuristics.scan_records(
+            records, allow_inline_ignore=not getattr(args, "no_inline_ignore", False)
+        )
 
     if args.judge or args.judge_all:
         targets = reports if args.judge_all else [r for r in reports if r.findings]
@@ -360,6 +390,15 @@ def _cmd_scan(args) -> int:
         from . import export as export_mod
         export_mod.write_html(result, args.html_out)
         print(f"html report: {args.html_out}")
+    if getattr(args, "gitlab_out", None):
+        from . import export as export_mod
+        export_mod.write_gitlab_codequality(result, args.gitlab_out)
+        print(f"gitlab codequality report: {args.gitlab_out}")
+    if getattr(args, "gha_annotations", False):
+        from . import export as export_mod
+        ann = export_mod.render_gha_annotations(result)
+        if ann:
+            print(ann)
 
     if not coverage.complete and (coverage.status != "no_sources" or args.update_baseline):
         return 2
@@ -508,6 +547,26 @@ def _cmd_ledger(args) -> int:
     import os
     from . import ledger
     try:
+        if args.lcmd == "prove":
+            fname = "provenance.jsonl" if args.stream == "provenance" else "events.jsonl"
+            receipt = ledger.prove_entry(os.path.join(args.state_dir, fname), args.seq, stream=args.stream)
+            parent = os.path.dirname(args.out)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(args.out, "w", encoding="utf-8") as fh:
+                json.dump(receipt, fh, indent=2, sort_keys=True)
+            print(f"proof written: {args.out} (stream={args.stream}, seq={args.seq}, tree_size={receipt['tree_size']})")
+            return 0
+        if args.lcmd == "verify-proof":
+            with open(args.proof, encoding="utf-8") as fh:
+                receipt = json.load(fh)
+            anchor_data = None
+            if args.anchor:
+                with open(args.anchor, encoding="utf-8") as fh:
+                    anchor_data = json.load(fh)
+            ledger.verify_proof_receipt(receipt, anchor=anchor_data)
+            print(f"proof valid: stream={receipt['stream']} seq={receipt['seq']} root={receipt['merkle_root'][:16]}")
+            return 0
         if args.lcmd == "anchor":
             fname = "provenance.jsonl" if args.stream == "provenance" else "events.jsonl"
             anchor = ledger.make_anchor(os.path.join(args.state_dir, fname), args.stream)
@@ -546,6 +605,16 @@ def _cmd_init(args) -> int:
     code, msg = init_cmd.run_init(args.target, dry_run=args.dry_run, force=args.force)
     stream = sys.stderr if code != 0 else sys.stdout
     print(msg, file=stream)
+    return code
+
+
+def _cmd_doctor(args) -> int:
+    from . import doctor
+    code, report = doctor.run_doctor(args.path, state_dir=args.state_dir)
+    if args.json_out:
+        print(json.dumps(report, indent=2))
+    else:
+        print(doctor.render_doctor(report))
     return code
 
 
@@ -593,6 +662,7 @@ def _cmd_hook(args) -> int:
         judge_provider=args.judge_provider,
         judge_url=args.judge_url,
         judge_model=args.model,
+        protocol=getattr(args, "protocol", "auto"),
     )
 
 
@@ -616,7 +686,9 @@ def _cmd_gateway(args) -> int:
         gateway = Gateway(backend, state_dir=args.state_dir, policy=policy,
                           judge_enabled=args.judge, judge_model=args.model, profile=profile,
                           judge_provider=args.judge_provider, judge_url=args.judge_url,
-                          judge_untrusted=args.judge_untrusted, pin_tools=args.pin_tools,
+                          judge_untrusted=args.judge_untrusted,
+                          pin_tools=args.pin_tools or getattr(args, "pin_tools_strict", False),
+                          strict_pins=getattr(args, "pin_tools_strict", False),
                           annotate_reads=args.annotate_reads)
         return gateway.run()
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:

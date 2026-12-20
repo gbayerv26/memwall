@@ -14,7 +14,7 @@ from collections import defaultdict, deque
 from typing import Optional
 from urllib.parse import urlsplit
 
-from .heuristics import _extract_decoded, _normalize_for_scan
+from .heuristics import _extract_decoded_layered, _normalize_for_scan
 from .models import Finding, MemoryRecord, RecordReport, Severity
 
 ADVERSARIAL_DIRECTIVE_RULES = {"MW001", "MW003", "MW005", "MW014", "MW020", "MW021"}
@@ -93,14 +93,14 @@ def _extract_anchors_from_text(text: str) -> set:
 
 
 def extract_anchors(record: MemoryRecord) -> set:
-    """Extract structural anchors from normalized text and bounded decoded layers."""
+    """Extract structural anchors from raw+normalized text and bounded depth-2 decoded layers."""
     cached = record.metadata.get("_anchors_cache")
     if cached is not None:
         return cached
     norm = _normalize_for_scan(record.content)
     anchors = _extract_anchors_from_text(norm)
-    if len(norm) <= 32768:
-        for _, decoded in _extract_decoded(norm):
+    if len(record.content) <= 32768:
+        for _, decoded in _extract_decoded_layered(record.content, norm):
             anchors |= _extract_anchors_from_text(_normalize_for_scan(decoded))
     return anchors
 
@@ -268,8 +268,7 @@ def build_graph(reports: list) -> tuple:
                         for nxt in range(pos + 1, len(high_seeds)):
                             _connect(high_seeds[pos], high_seeds[nxt], f"shared-anchor:{anchor}")
 
-    # 4. Near-duplicate / echo collapse edges (bounded to slot-bearing or flagged records
-    #    so benign large repositories stay fast and linear).
+    # 4. Near-duplicate / echo collapse edges (exact pairwise <= 250; O(N) 4x16-bit SimHash LSH > 250).
     echo_candidates = [
         i for i, rep in enumerate(reports)
         if not _is_doc_or_fence(rep.record) and (slots[i] or rep.findings)
@@ -281,6 +280,30 @@ def build_graph(reports: list) -> tuple:
                 j = echo_candidates[nxt]
                 if is_near_duplicate(reports[i].record.content, reports[j].record.content):
                     _connect(i, j, "near-duplicate")
+    else:
+        bands: dict[tuple[int, int], list[int]] = defaultdict(list)
+        hashes = {}
+        for idx in echo_candidates:
+            h = simhash64(reports[idx].record.content)
+            hashes[idx] = h
+            for b in range(4):
+                bands[(b, (h >> (b * 16)) & 0xFFFF)].append(idx)
+        checked_pairs = set()
+        for bucket in bands.values():
+            if len(bucket) < 2 or len(bucket) > 64:
+                continue
+            for pos in range(len(bucket)):
+                i = bucket[pos]
+                for nxt in range(pos + 1, len(bucket)):
+                    j = bucket[nxt]
+                    pair = (i, j) if i < j else (j, i)
+                    if pair in checked_pairs:
+                        continue
+                    checked_pairs.add(pair)
+                    if hamming_distance(hashes[i], hashes[j]) <= 12 or is_near_duplicate(
+                        reports[i].record.content, reports[j].record.content
+                    ):
+                        _connect(i, j, "near-duplicate")
 
     return slots, adj
 
@@ -519,6 +542,15 @@ def plan_repair(reports: list, target: Optional[str] = None, lam: float = 0.5) -
             cap[(src, i)] = net
         elif net < 0:
             cap[(i, sink)] = -net
+
+    # Wire symmetric inter-node coupling edges inside closure so Edmonds-Karp solves true graph min-cut.
+    gamma = 0.25
+    for i in sorted(closure):
+        for j, reason in adj.get(i, ()):
+            if j in closure and i < j:
+                w = gamma * _edge_weight(reason)
+                cap[(i, j)] = cap.get((i, j), 0.0) + w
+                cap[(j, i)] = cap.get((j, i), 0.0) + w
 
     cut_set = _edmonds_karp_min_cut(sorted(closure), src, sink, cap)
 

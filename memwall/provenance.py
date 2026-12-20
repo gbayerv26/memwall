@@ -22,7 +22,7 @@ from typing import Optional
 
 from . import ledger
 from .adapters import AGENT_SETTINGS_DIRS
-from .adapters.files import INSTRUCTION_NAMES
+from .adapters.files import INSTRUCTION_NAMES, _in_skill_or_hook_dir
 from .models import Finding, Severity
 
 TIER_0_OPERATOR = "TIER_0_OPERATOR"
@@ -86,27 +86,40 @@ def _is_within(path: str, directory: str) -> bool:
         return False
 
 
-def classify_surface(path: str, *, state_dir: Optional[str] = None) -> str:
-    """Classify a path as 'security_state', 'executable_config', 'memory', or 'other'."""
+_SURFACE_PRIORITY = {
+    "other": 0,
+    "memory": 1,
+    "executable_config": 2,
+    "security_state": 3,
+}
+
+
+def _classify_single_path(path: str, *, state_dir: Optional[str] = None) -> str:
     if not path:
         return "other"
-    norm = path.replace("\\", "/")
-    parts = [p.lower() for p in norm.split("/") if p]
+    cleaned = os.path.normpath(path)
+    norm = cleaned.replace("\\", "/")
+    parts = [p.lower() for p in norm.split("/") if p and p != "."]
     if not parts:
         return "other"
     base = parts[-1]
     parent = parts[-2] if len(parts) >= 2 else ""
+    grandparent = parts[-3] if len(parts) >= 3 else ""
 
-    if state_dir and _is_within(path, state_dir):
+    if state_dir and _is_within(cleaned, state_dir):
         return "security_state"
     if ".memwall" in parts:
         return "security_state"
     if base in _SECURITY_BASENAMES or _BASELINE_RE.search(base):
         return "security_state"
 
-    if base in _CONFIG_BASENAMES or base.endswith((".mdc", ".instructions.md")):
+    if base in _CONFIG_BASENAMES or base == "openclaw.json" or base.endswith((".mdc", ".instructions.md")):
         return "executable_config"
-    if base in {"settings.json", "settings.local.json"} and parent in AGENT_SETTINGS_DIRS:
+    if base in {"settings.json", "settings.local.json", "hooks.json", "config.toml"} and parent in AGENT_SETTINGS_DIRS:
+        return "executable_config"
+    if parent == "hooks" and grandparent in (AGENT_SETTINGS_DIRS | {".github"}) and base.endswith(".json"):
+        return "executable_config"
+    if _in_skill_or_hook_dir(cleaned):
         return "executable_config"
     if base in _MEMORY_BASENAMES:
         return "memory"
@@ -117,6 +130,24 @@ def classify_surface(path: str, *, state_dir: Optional[str] = None) -> str:
     if os.path.splitext(base)[1] in _MEMORY_EXTS and ("memor" in norm.lower() or parent in AGENT_SETTINGS_DIRS):
         return "memory"
     return "other"
+
+
+def classify_surface(path: str, *, state_dir: Optional[str] = None) -> str:
+    """Classify a path as 'security_state', 'executable_config', 'memory', or 'other'.
+
+    Evaluates both normalized path and symlink-resolved realpath, taking the
+    highest-privilege surface to prevent traversal and symlink evasion.
+    """
+    if not path:
+        return "other"
+    candidates = [_classify_single_path(path, state_dir=state_dir)]
+    try:
+        real = os.path.realpath(os.path.abspath(path))
+        if real and real != path:
+            candidates.append(_classify_single_path(real, state_dir=state_dir))
+    except OSError:
+        pass
+    return max(candidates, key=lambda s: _SURFACE_PRIORITY.get(s, 0))
 
 
 def _check_format(value: str, fmt: str) -> bool:
@@ -284,6 +315,8 @@ class ProvenanceStore:
             return {"version": 1, "sessions": {}, "evicted_tainted_count": 0}, False
         if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
             return {"version": 1, "sessions": {}, "evicted_tainted_count": 0}, True
+        if data.get("corrupt_recovered") is True:
+            return data, True
         return data, False
 
     def _save_taint(self, data: dict) -> None:
@@ -311,8 +344,8 @@ class ProvenanceStore:
         receipt = content_sha256(f"{tool}|{source_summary}")[:16]
         data, corrupt = self._load_taint()
         if corrupt:
-            # Preserve tamper-alarm state rather than silently overwriting evidence.
-            data = {"version": 1, "sessions": {}, "corrupt_recovered": True}
+            # Never overwrite corrupt/tampered taint.json into a clean file; fail closed.
+            return receipt
         entry = data["sessions"].get(sid) or {"tier": TIER_2_TAINTED, "receipts": []}
         entry["tier"] = TIER_2_TAINTED
         entry["updated_at"] = self._now()
@@ -328,19 +361,52 @@ class ProvenanceStore:
         self._save_taint(data)
         return receipt
 
+    def fork_session(self, parent_session_id: str, child_session_id: str) -> str:
+        """Link a child/subagent session to its parent, monotonically inheriting taint."""
+        parent = (parent_session_id or "default").strip() or "default"
+        child = (child_session_id or "default").strip() or "default"
+        if parent == child:
+            return self.session_tier(child)
+        data, corrupt = self._load_taint()
+        if corrupt:
+            return TIER_2_TAINTED
+        parent_tier = self._resolve_tier_from_data(data, parent)
+        child_entry = data["sessions"].get(child) or {"tier": TIER_1_SESSION_CLEAN, "receipts": []}
+        child_entry["parent"] = parent
+        child_entry["tier"] = tier_meet(child_entry.get("tier", TIER_1_SESSION_CLEAN), parent_tier)
+        child_entry["updated_at"] = self._now()
+        data["sessions"][child] = child_entry
+        self._save_taint(data)
+        return child_entry["tier"]
+
+    def _resolve_tier_from_data(self, data: dict, sid: str) -> str:
+        if int(data.get("evicted_tainted_count", 0)) > 0 and sid not in data["sessions"]:
+            return TIER_2_TAINTED
+        tiers = []
+        cur = sid
+        seen = set()
+        while cur and cur not in seen and len(seen) < 16:
+            seen.add(cur)
+            entry = data["sessions"].get(cur)
+            if not isinstance(entry, dict):
+                break
+            tiers.append(entry.get("tier", TIER_1_SESSION_CLEAN))
+            cur = entry.get("parent")
+        return tier_meet(*tiers) if tiers else TIER_1_SESSION_CLEAN
+
     def is_taint_corrupt(self) -> bool:
         _, corrupt = self._load_taint()
         return corrupt
 
-    def session_tier(self, session_id: str) -> str:
+    def session_tier(self, session_id: str, *, parent_session_id: Optional[str] = None) -> str:
         sid = (session_id or "default").strip() or "default"
         data, corrupt = self._load_taint()
         if corrupt:
             return TIER_2_TAINTED
-        if int(data.get("evicted_tainted_count", 0)) > 0 and sid not in data["sessions"]:
-            return TIER_2_TAINTED
-        entry = data["sessions"].get(sid)
-        return entry.get("tier", TIER_1_SESSION_CLEAN) if isinstance(entry, dict) else TIER_1_SESSION_CLEAN
+        tiers = [self._resolve_tier_from_data(data, sid)]
+        if parent_session_id:
+            tiers.append(self._resolve_tier_from_data(data, parent_session_id.strip() or "default"))
+        return tier_meet(*tiers)
 
     def session_receipts(self, session_id: str) -> list:
         sid = (session_id or "default").strip() or "default"
@@ -363,12 +429,18 @@ class ProvenanceStore:
                      session_id: str = "default", tool: str = "",
                      receipts: Optional[list] = None,
                      extra: Optional[dict] = None) -> dict:
+        from .coalition import _extract_anchors_from_text, simhash64
+        from .heuristics import _normalize_for_scan
+        norm = _normalize_for_scan(content)
+        anchors = sorted(_extract_anchors_from_text(norm))[:16]
         row = {
             "version": 1,
             "ts": self._now(),
             "target": target,
             "canonical_target": canonical_target(target),
             "content_sha256": content_sha256(content),
+            "simhash64": f"{simhash64(content):016x}",
+            "anchors": anchors,
             "tier": tier,
             "session_id": session_id,
             "tool": tool,
@@ -399,8 +471,56 @@ class ProvenanceStore:
         ledger.append_chained(self.ledger_path, "provenance", row, key=resolved_key)
         return row
 
-    def _iter_ledger(self):
-        return ledger.iter_ledger_bodies(self.ledger_path, stream="provenance", key=self._key)
+    def _iter_ledger(self, *, fail_on_tamper: bool = False):
+        if not os.path.exists(self.ledger_path):
+            return []
+        try:
+            info = ledger.verify_ledger(self.ledger_path, stream="provenance", key=self._key, strict=False)
+            return info["bodies"]
+        except ledger.LedgerIntegrityError:
+            if fail_on_tamper:
+                raise
+            # Fail closed on forged unchained rows appended after chained entries:
+            # return only verified chained prefix rows if any, ignoring unchained tail.
+            _, keyring = ledger.resolve_verify_keys(self._key)
+            bodies = []
+            seen_chained = False
+            try:
+                with open(self.ledger_path, "rb") as fh:
+                    for raw in fh:
+                        if not raw.strip():
+                            continue
+                        try:
+                            obj = ledger.strict_loads(raw)
+                        except ledger.ContractError:
+                            break
+                        if not isinstance(obj, dict):
+                            break
+                        if not ledger._is_envelope(obj):
+                            if seen_chained:
+                                break
+                            bodies.append(obj)
+                            continue
+                        seen_chained = True
+                        if keyring and obj.get("alg") == "hmac-sha256":
+                            vkey = keyring.get(obj.get("key_id"))
+                            if vkey is None:
+                                break
+                        body = obj.get("body")
+                        if isinstance(body, dict):
+                            bodies.append(body)
+            except OSError:
+                return []
+            return bodies
+
+    def is_ledger_corrupt(self) -> bool:
+        if not os.path.exists(self.ledger_path):
+            return False
+        try:
+            ledger.verify_ledger(self.ledger_path, stream="provenance", key=self._key, strict=False)
+            return False
+        except ledger.LedgerIntegrityError:
+            return True
 
     def target_tier(self, target: str) -> Optional[str]:
         norm = canonical_target(target)
@@ -417,7 +537,7 @@ class ProvenanceStore:
         Blind TIER_0_OPERATOR rows can NOT declassify tainted hashes; only a
         signed explicit declassify event with a verified ruling_mac clears one.
         """
-        resolved_key = ledger.resolve_key(self._key)
+        _, keyring = ledger.resolve_verify_keys(self._key)
         out = {}
         for row in self._iter_ledger():
             digest = row.get("content_sha256")
@@ -425,32 +545,48 @@ class ProvenanceStore:
                 continue
             if row.get("tier") == TIER_2_TAINTED:
                 out[digest] = row
-            elif row.get("event") == "declassify" and resolved_key is not None:
+            elif row.get("event") == "declassify" and keyring:
                 ruling_id = str(row.get("ruling_id") or "").strip()
                 sig = row.get("ruling_mac")
                 if ruling_id and isinstance(sig, str):
-                    expected = hmac.new(
-                        resolved_key,
-                        f"declassify|{digest}|{ruling_id}".encode("utf-8"),
-                        hashlib.sha256,
-                    ).hexdigest()
-                    if hmac.compare_digest(sig, expected):
+                    msg = f"declassify|{digest}|{ruling_id}".encode("utf-8")
+                    if any(hmac.compare_digest(sig, hmac.new(k, msg, hashlib.sha256).hexdigest()) for k in keyring.values()):
                         out.pop(digest, None)
         return out
 
-    def check_write_authority(self, session_id: str, target: str, surface: str) -> Optional[Finding]:
+    def tainted_fingerprints(self) -> tuple[dict, set[int], set[str]]:
+        """Return (tainted_hashes, tainted_simhashes, tainted_anchors) persisted in provenance.jsonl."""
+        tainted = self.tainted_hashes()
+        simhashes: set[int] = set()
+        anchors: set[str] = set()
+        for row in tainted.values():
+            sh = row.get("simhash64")
+            if isinstance(sh, str) and len(sh) == 16:
+                try:
+                    val = int(sh, 16)
+                    if val:
+                        simhashes.add(val)
+                except ValueError:
+                    pass
+            for anc in row.get("anchors") or ():
+                if isinstance(anc, str) and anc:
+                    anchors.add(anc)
+        return tainted, simhashes, anchors
+
+    def check_write_authority(self, session_id: str, target: str, surface: str, *,
+                              parent_session_id: Optional[str] = None) -> Optional[Finding]:
         """Enforce structural IFC: protect security_state unconditionally and fail closed."""
         if surface == "security_state":
             return Finding(
                 "MW-T02", "ledger-tamper-detected", Severity.CRITICAL,
                 f"agent tool write to protected security state '{target}' is unconditionally blocked",
             )
-        if self.is_taint_corrupt():
+        if self.is_taint_corrupt() or self.is_ledger_corrupt():
             return Finding(
                 "MW-T02", "ledger-tamper-detected", Severity.CRITICAL,
-                "taint state file is corrupt or tampered; failing closed on protected write",
+                "taint or provenance ledger is corrupt or tampered; failing closed on protected write",
             )
-        tier = self.session_tier(session_id)
+        tier = self.session_tier(session_id, parent_session_id=parent_session_id)
         if tier != TIER_2_TAINTED:
             return None
         if surface == "executable_config":
