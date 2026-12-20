@@ -59,7 +59,13 @@ def main(argv=None) -> int:
                         help="semantic judge provider (default: auto-detect from env or --judge-url)")
     scan_p.add_argument("--judge-url", default=None,
                         help="custom HTTP/HTTPS endpoint for local or compatible judge servers")
+    scan_p.add_argument("--judge-mode", choices=["generative", "classifier"], default="generative",
+                        help="judge API mode: generative LLM rubric or local SLM /classify endpoint")
     scan_p.add_argument("--model", default=None, help="judge model (default depends on provider)")
+    scan_p.add_argument("--behavioral", action="store_true",
+                        help="also run Pass 1.5 zero-dep behavioral/formation anomaly analysis (MW-B01..B04)")
+    scan_p.add_argument("--check-supply-chain", action="store_true",
+                        help="also flag unpinned npx/uvx/docker MCP server packages (MW-S01)")
     scan_p.add_argument("--json", dest="json_out", metavar="PATH", help="write a JSON report")
     scan_p.add_argument("--markdown", dest="md_out", metavar="PATH", help="write a Markdown report")
     scan_p.add_argument("--sarif", dest="sarif_out", metavar="PATH",
@@ -101,7 +107,9 @@ def main(argv=None) -> int:
     la_p = ledger_sub.add_parser("anchor", help="write a detached anchor checkpoint JSON")
     la_p.add_argument("--state-dir", default=".memwall")
     la_p.add_argument("--stream", choices=["provenance", "events"], default="provenance")
-    la_p.add_argument("--out", required=True, metavar="PATH", help="output anchor JSON path")
+    la_p.add_argument("--out", default=None, metavar="PATH", help="output anchor JSON path")
+    la_p.add_argument("--git-note", action="store_true", help="also store anchor in git notes (refs/notes/memwall-anchors)")
+    la_p.add_argument("--repo", default=".", help="git repository path for --git-note")
     lp_p = ledger_sub.add_parser("prove", help="generate an RFC 6962 Merkle inclusion proof receipt for one row")
     lp_p.add_argument("--state-dir", default=".memwall")
     lp_p.add_argument("--stream", choices=["provenance", "events"], default="provenance")
@@ -113,7 +121,7 @@ def main(argv=None) -> int:
 
     init_p = sub.add_parser("init", help="scaffold Memwall hooks, portable AI skill, CI workflow, pre-commit, or .memwallignore")
     init_p.add_argument("target", choices=[
-        "claude", "cursor", "gemini", "codex", "copilot", "windsurf",
+        "detect", "claude", "cursor", "gemini", "codex", "copilot", "windsurf",
         "skill", "gha", "gitlab-ci", "pre-commit", "ignore",
     ])
     init_p.add_argument("--dry-run", action="store_true", help="preview changes without writing files")
@@ -124,11 +132,60 @@ def main(argv=None) -> int:
     doc_p.add_argument("--state-dir", default=".memwall", help="sidecar state directory")
     doc_p.add_argument("--json", dest="json_out", action="store_true", help="print JSON output")
 
+    rep_p = sub.add_parser("repair", help="safely preview, apply, or rollback surgical min-cut memory repairs")
+    rep_p.add_argument("path", nargs="?", default=".", help="memory file, export, or directory to repair")
+    rep_p.add_argument("--target", default=None, help="optional seed ID, rule ID, or substring")
+    rep_p.add_argument("--format", choices=["auto", *adapters.ADAPTERS], default="auto")
+    rep_p.add_argument("--state-dir", default=".memwall", help="directory for repair backups and ledger logs")
+    rep_p.add_argument("--apply", action="store_true", help="apply surgical repair atomically (default is dry-run)")
+    rep_p.add_argument("--include-protected", action="store_true", help="redact protected instruction/TIER_0 records with tombstones")
+    rep_p.add_argument("--rollback", default=None, metavar="REPAIR_ID", help="restore exact pre-image backup for REPAIR_ID")
+    rep_p.add_argument("--force", action="store_true", help="force rollback even if file was modified after repair")
+    rep_p.add_argument("--json", dest="json_out", action="store_true", help="print JSON output")
+
+    lock_p = sub.add_parser("lock", help="pin and verify instructions, skill bundles, configs, and MCP tool catalogs (memwall.lock)")
+    lock_sub = lock_p.add_subparsers(dest="lockcmd", required=True)
+    li_p = lock_sub.add_parser("init", help="generate memwall.lock for the workspace")
+    li_p.add_argument("--path", default=".")
+    li_p.add_argument("--out", default="memwall.lock")
+    li_p.add_argument("--state-dir", default=".memwall")
+    lv2_p = lock_sub.add_parser("verify", help="verify workspace against memwall.lock (exit 1 on MW-S02 drift)")
+    lv2_p.add_argument("--path", default=".")
+    lv2_p.add_argument("--lockfile", default="memwall.lock")
+    lv2_p.add_argument("--state-dir", default=".memwall")
+    lv2_p.add_argument("--sig", default=None, help="optional OpenSSH .sig file to verify with --allowed-signers")
+    lv2_p.add_argument("--allowed-signers", default=None, help="OpenSSH allowed_signers file")
+    lv2_p.add_argument("--identity", default=None, help="expected signer identity in allowed_signers")
+    lv2_p.add_argument("--check-unpinned", action="store_true", help="also fail on floating npx/uvx/docker MCP packages (MW-S01)")
+    ls_p = lock_sub.add_parser("sign", help="sign memwall.lock with OS-native ssh-keygen -Y (Ed25519 / FIDO2)")
+    ls_p.add_argument("--lockfile", default="memwall.lock")
+    ls_p.add_argument("--key", required=True, help="path to SSH private key or FIDO2 sk-ssh key")
+    ls_p.add_argument("--out", default=None, help="optional signature output path (default: <lockfile>.sig)")
+
+    bun_p = sub.add_parser("bundle", help="export or verify offline compliance evidence bundles (EU AI Act / NIST / OWASP ASI06)")
+    bun_sub = bun_p.add_subparsers(dest="buncmd", required=True)
+    be_p = bun_sub.add_parser("export", help="export verifiable compliance evidence .tar.gz")
+    be_p.add_argument("--state-dir", default=".memwall")
+    be_p.add_argument("--lockfile", default=None, help="optional memwall.lock to include")
+    be_p.add_argument("--out", required=True, metavar="PATH", help="output .tar.gz bundle path")
+    bv_p = bun_sub.add_parser("verify", help="verify compliance bundle tarball offline")
+    bv_p.add_argument("bundle", metavar="PATH", help="bundle .tar.gz path")
+
+    hyg_p = sub.add_parser("hygiene", help="audit memory stores for leaked secrets (MW022), staleness, echo bloat, and PII")
+    hyg_p.add_argument("path", help="memory file, export, or directory to audit")
+    hyg_p.add_argument("--format", choices=["auto", *adapters.ADAPTERS], default="auto")
+    hyg_p.add_argument("--max-age", type=_positive_int, default=None, metavar="DAYS", help="flag records older than DAYS")
+    hyg_p.add_argument("--redact-secrets", action="store_true", help="redact MW022 secrets (requires --apply)")
+    hyg_p.add_argument("--apply", action="store_true", help="apply secret redactions atomically")
+    hyg_p.add_argument("--state-dir", default=".memwall")
+    hyg_p.add_argument("--json", dest="json_out", action="store_true", help="print JSON output")
+
     eval_p = sub.add_parser("eval", help="run deterministic offline evaluation battery")
     eval_p.add_argument("--battery", default=None, metavar="PATH", help="optional alternate battery JSON")
     eval_p.add_argument("--json", dest="json_out", metavar="PATH", help="write evaluation JSON report")
     eval_p.add_argument("--compare", default=None, metavar="PREV.json", help="paired comparison with exact McNemar test")
     eval_p.add_argument("--self-check", action="store_true", help="verify always-allow, always-block, and oracle baselines")
+    eval_p.add_argument("--mutate", action="store_true", help="run deterministic 7-family red-team mutation eval (ARS)")
     eval_p.add_argument("--fail-fpr", type=float, default=None, help="exit 1 if false positive rate exceeds FLOAT")
     eval_p.add_argument("--min-recall", type=float, default=None, help="exit 1 if recall is below FLOAT")
 
@@ -153,6 +210,10 @@ def main(argv=None) -> int:
     watch_p.add_argument("--once", action="store_true", help="run a single delta check and exit")
     watch_p.add_argument("--fail-on-new", action="store_true",
                          help="with --once, exit 1 if any new finding appeared")
+    watch_p.add_argument("--jsonl-events", default=None, metavar="PATH", help="append SIEM NDJSON alert events")
+    watch_p.add_argument("--webhook", default=None, metavar="URL", help="send HMAC-signed webhook alerts")
+    watch_p.add_argument("--otel-endpoint", default=None, metavar="URL", help="emit OpenTelemetry GenAI OTLP/HTTP events")
+    watch_p.add_argument("--emit-repair-plan", default=None, metavar="DIR", help="write min-cut repair plans on new findings")
 
     forget_p = sub.add_parser("forget-check",
                               help="GDPR: find memories that still reference a subject (right to be forgotten)")
@@ -160,9 +221,22 @@ def main(argv=None) -> int:
     forget_p.add_argument("--subject", action="append", default=[], metavar="ID",
                           help="identifier to search for (email, name, id); repeatable")
     forget_p.add_argument("--format", choices=["auto", *adapters.ADAPTERS], default="auto")
+    forget_p.add_argument("--trace-lineage", action="store_true",
+                          help="also check near-duplicate echoes and .memwall sidecar logs for subject residue")
+    forget_p.add_argument("--state-dir", default=".memwall", help="sidecar state dir for --trace-lineage / --cert-out")
+    forget_p.add_argument("--cert-out", default=None, metavar="PATH",
+                          help="write a privacy-preserving signed GDPR Art. 17 erasure certificate JSON")
     forget_p.add_argument("--json", dest="json_out", metavar="PATH", help="write a JSON report")
 
-    gw_p = sub.add_parser("gateway", help="run the MCP quarantine gateway in front of a memory server")
+    gw_p = sub.add_parser("gateway", help="run the MCP quarantine gateway (stdio or Streamable HTTP proxy)")
+    gw_p.add_argument("--http", dest="http_bind", default=None, metavar="HOST:PORT",
+                      help="run as MCP Streamable HTTP / SSE reverse proxy (e.g. 127.0.0.1:8787)")
+    gw_p.add_argument("--upstream", default=None, metavar="URL",
+                      help="upstream remote MCP HTTP/HTTPS endpoint for --http mode")
+    gw_p.add_argument("--allowed-origin", action="append", default=[], metavar="ORIGIN",
+                      help="additional allowed Origin header for --http mode (loopback always allowed)")
+    gw_p.add_argument("--lockfile", default=None, metavar="PATH",
+                      help="enforce zero-TOFU MCP tools/list verification against memwall.lock (MW-S02)")
     gw_p.add_argument("--state-dir", default=".memwall", help="where to keep the event log and quarantine")
     gw_p.add_argument("--block-at", choices=["low", "medium", "high", "critical"], default="high",
                       help="quarantine writes with findings at or above this severity")
@@ -176,6 +250,8 @@ def main(argv=None) -> int:
                       help="consult the semantic judge on heuristically flagged writes")
     gw_p.add_argument("--judge-untrusted", action="store_true",
                       help="also screen unflagged writes from non-user origins with the semantic judge")
+    gw_p.add_argument("--judge-mode", choices=["generative", "classifier"], default="generative",
+                      help="judge mode: generative LLM rubric or local SLM /classify endpoint")
     gw_p.add_argument("--pin-tools", action="store_true",
                       help="pin MCP tools/list schemas and descriptions to block stale-authority drift (MW-P01)")
     gw_p.add_argument("--pin-tools-strict", action="store_true",
@@ -202,6 +278,8 @@ def main(argv=None) -> int:
     q_show.add_argument("qid")
     q_release = q_sub.add_parser("release", help="replay an approved entry to the backend")
     q_release.add_argument("qid")
+    q_release.add_argument("--upstream", default=None, metavar="URL",
+                           help="remote Streamable HTTP MCP server URL (alternative to stdio command after --)")
     q_release.add_argument("backend", nargs=argparse.REMAINDER,
                            help="backend command after --, same as the gateway wraps")
     q_drop = q_sub.add_parser("drop", help="discard an entry (kept in the audit trail)")
@@ -258,6 +336,14 @@ def main(argv=None) -> int:
         return _cmd_init(args)
     if args.command == "doctor":
         return _cmd_doctor(args)
+    if args.command == "repair":
+        return _cmd_repair(args)
+    if args.command == "lock":
+        return _cmd_lock(args)
+    if args.command == "bundle":
+        return _cmd_bundle(args)
+    if args.command == "hygiene":
+        return _cmd_hygiene(args)
     if args.command == "eval":
         return _cmd_eval(args)
     if args.command == "hook":
@@ -332,6 +418,19 @@ def _cmd_scan(args) -> int:
             records, allow_inline_ignore=not getattr(args, "no_inline_ignore", False)
         )
 
+    if getattr(args, "behavioral", False):
+        from .retrieval_fw import analyze_behavioral
+        for rep in reports:
+            rep.findings.extend(analyze_behavioral(rep.record))
+    if getattr(args, "check_supply_chain", False):
+        from . import lockfile
+        from .models import MemoryRecord, RecordReport
+        for f in lockfile.check_unpinned_mcp(args.path):
+            reports.append(RecordReport(
+                record=MemoryRecord(id="supply-chain:mcp", content=f.message, store="mcp-config", source=args.path),
+                findings=[f],
+            ))
+
     if args.judge or args.judge_all:
         targets = reports if args.judge_all else [r for r in reports if r.findings]
         if targets:
@@ -340,6 +439,8 @@ def _cmd_scan(args) -> int:
                 kwargs["provider"] = args.judge_provider
             if args.judge_url:
                 kwargs["base_url"] = args.judge_url
+            if getattr(args, "judge_mode", "generative") != "generative":
+                kwargs["mode"] = args.judge_mode
             judge_mod.judge(targets, model=args.model, **kwargs)
 
     if args.update_baseline and not args.baseline:
@@ -448,7 +549,13 @@ def _cmd_watch(args) -> int:
             return 0
         print(f"memwall watch: monitoring {args.path} every {args.interval}s "
               f"(state={args.state_dir}); Ctrl-C to stop")
-        monitor.watch(args.path, args.state_dir, args.interval, args.format, on_tick=_print_tick)
+        monitor.watch(
+            args.path, args.state_dir, args.interval, args.format, on_tick=_print_tick,
+            jsonl_events=getattr(args, "jsonl_events", None),
+            webhook_url=getattr(args, "webhook", None),
+            otel_endpoint=getattr(args, "otel_endpoint", None),
+            emit_repair_plan_dir=getattr(args, "emit_repair_plan", None),
+        )
     except KeyboardInterrupt:
         print("\nstopped")
     return 0
@@ -461,7 +568,11 @@ def _cmd_forget(args) -> int:
         print("memwall: forget-check needs at least one --subject", file=sys.stderr)
         return 2
     records, coverage = adapters.load_with_coverage(args.path, args.format)
-    hits = forget.find_subject(records, normalized_subjects)
+    hits = forget.find_subject(
+        records, normalized_subjects,
+        trace_lineage=getattr(args, "trace_lineage", False),
+        state_dir=getattr(args, "state_dir", ".memwall"),
+    )
 
     subjects = ", ".join(normalized_subjects)
     print(coverage.summary())
@@ -496,6 +607,14 @@ def _cmd_forget(args) -> int:
         with open(args.json_out, "w", encoding="utf-8") as fh:
             json.dump(data, fh, indent=2, ensure_ascii=False)
         print(f"json report: {args.json_out}")
+    if getattr(args, "cert_out", None):
+        cert = forget.build_erasure_certificate(
+            normalized_subjects, hits=hits, coverage_dict=coverage.to_dict(),
+            state_dir=getattr(args, "state_dir", ".memwall"),
+        )
+        with open(args.cert_out, "w", encoding="utf-8") as fh:
+            json.dump(cert, fh, indent=2, sort_keys=True)
+        print(f"erasure certificate: {args.cert_out} (erased_in_scope={cert['erased_in_scope']})")
 
     if not coverage.complete:
         return 2
@@ -570,12 +689,20 @@ def _cmd_ledger(args) -> int:
         if args.lcmd == "anchor":
             fname = "provenance.jsonl" if args.stream == "provenance" else "events.jsonl"
             anchor = ledger.make_anchor(os.path.join(args.state_dir, fname), args.stream)
-            parent = os.path.dirname(args.out)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(args.out, "w", encoding="utf-8") as fh:
-                json.dump(anchor, fh, indent=2, sort_keys=True)
-            print(f"anchor written: {args.out} (stream={args.stream}, seq={anchor['seq']})")
+            if not args.out and not getattr(args, "git_note", False):
+                print("memwall ledger anchor: specify --out PATH and/or --git-note", file=sys.stderr)
+                return 2
+            if args.out:
+                parent = os.path.dirname(args.out)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+                with open(args.out, "w", encoding="utf-8") as fh:
+                    json.dump(anchor, fh, indent=2, sort_keys=True)
+                print(f"anchor written: {args.out} (stream={args.stream}, seq={anchor['seq']})")
+            if getattr(args, "git_note", False):
+                from . import signing
+                ref = signing.anchor_to_git_note(args.repo, anchor)
+                print(f"anchor stored in git note: {ref} (stream={args.stream}, seq={anchor['seq']})")
             return 0
         anchor_data = None
         if args.anchor:
@@ -618,6 +745,116 @@ def _cmd_doctor(args) -> int:
     return code
 
 
+def _cmd_repair(args) -> int:
+    from . import repair
+    try:
+        if args.rollback:
+            res = repair.rollback_repair(args.rollback, state_dir=args.state_dir, force=args.force)
+            if args.json_out:
+                print(json.dumps(res, indent=2))
+            else:
+                print(f"rolled back {res['repair_id']}: restored {len(res['restored'])} file(s)")
+            return 0
+        res = repair.plan_and_repair(
+            args.path, fmt=args.format, target=args.target, state_dir=args.state_dir,
+            apply=args.apply, include_protected=args.include_protected,
+        )
+        if args.json_out:
+            print(json.dumps(res, indent=2))
+        else:
+            mode = "APPLIED" if res["applied"] else "DRY-RUN"
+            plan = res["plan"]
+            print(
+                f"memwall repair [{mode}]: files={len(res['files_targeted'])} "
+                f"cuts_all_slot_paths={plan['cuts_all_slot_paths']} "
+                f"benign_utility_at_risk={plan['benign_utility_at_risk']:.2%} "
+                f"skipped_protected={len(res['skipped_protected'])}"
+            )
+            for diff_text in res["diffs"].values():
+                if diff_text:
+                    print(diff_text)
+            if res["applied"]:
+                print(f"repair_id={res['repair_id']} post_scan_cuts_all={res['post_scan_cuts_all']}")
+                print(f"rollback with: memwall repair --rollback {res['repair_id']} --state-dir {args.state_dir}")
+        return 0
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"memwall repair: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_lock(args) -> int:
+    import os
+    from . import lockfile, signing
+    try:
+        if args.lockcmd == "init":
+            pins_path = os.path.join(args.state_dir, "tool-pins.json")
+            lock = lockfile.build_lockfile(args.path, tool_pins_path=pins_path)
+            lockfile.write_lockfile(lock, args.out)
+            print(
+                f"lockfile written: {args.out} "
+                f"(instructions={len(lock['instructions'])}, skills={len(lock['skill_bundles'])}, "
+                f"configs={len(lock['configs'])}, mcp_tools={len(lock['mcp_tools'])})"
+            )
+            return 0
+        if args.lockcmd == "sign":
+            sig_path = signing.sign_file_ssh(args.lockfile, args.key, namespace="memwall.lock.v1", sig_out=args.out)
+            print(f"signed {args.lockfile} -> {sig_path}")
+            return 0
+        # verify
+        if args.sig:
+            if not args.allowed_signers or not args.identity:
+                print("memwall lock verify: --sig requires --allowed-signers and --identity", file=sys.stderr)
+                return 2
+            signing.verify_file_ssh(args.lockfile, args.sig, args.allowed_signers, identity=args.identity)
+        pins_path = os.path.join(args.state_dir, "tool-pins.json")
+        findings = lockfile.verify_lockfile(args.path, args.lockfile, tool_pins_path=pins_path)
+        if args.check_unpinned:
+            findings.extend(lockfile.check_unpinned_mcp(args.path))
+        if not findings:
+            print(f"lockfile valid: {args.lockfile}")
+            return 0
+        for f in findings:
+            print(f"  [{f.severity.name}] {f.rule_id} {f.rule_name}: {f.message}")
+        return 1
+    except Exception as exc:
+        print(f"memwall lock: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_bundle(args) -> int:
+    from . import signing
+    try:
+        if args.buncmd == "export":
+            manifest = signing.export_compliance_bundle(
+                args.state_dir, args.out, lockfile_path=args.lockfile,
+            )
+            print(f"compliance bundle written: {args.out} (files={len(manifest['file_digests'])})")
+            return 0
+        manifest = signing.verify_compliance_bundle(args.bundle)
+        print(f"compliance bundle valid: {args.bundle} (memwall={manifest['memwall_version']}, files={len(manifest['file_digests'])})")
+        return 0
+    except Exception as exc:
+        print(f"memwall bundle: FAILED: {exc}", file=sys.stderr)
+        return 2
+
+
+def _cmd_hygiene(args) -> int:
+    from . import hygiene
+    try:
+        res = hygiene.audit_hygiene(
+            args.path, fmt=args.format, max_age_days=args.max_age,
+            redact_secrets=args.redact_secrets, apply=args.apply, state_dir=args.state_dir,
+        )
+        if args.json_out:
+            print(json.dumps(res, indent=2))
+        else:
+            print(hygiene.render_hygiene(res))
+        return 1 if res["secrets"] else 0
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"memwall hygiene: {exc}", file=sys.stderr)
+        return 2
+
+
 def _cmd_eval(args) -> int:
     from . import eval_harness
     try:
@@ -635,10 +872,17 @@ def _cmd_eval(args) -> int:
                 prev = json.load(fh)
             comparison = eval_harness.compare_results(prev, result)
         print(eval_harness.render_eval(result, comparison))
+        mut_res = None
+        if getattr(args, "mutate", False):
+            mut_res = eval_harness.run_mutation_eval(args.battery)
+            print("")
+            print(eval_harness.render_mutation_eval(mut_res))
         if args.json_out:
             out_data = dict(result)
             if comparison is not None:
                 out_data["comparison"] = comparison
+            if mut_res is not None:
+                out_data["mutation"] = mut_res
             with open(args.json_out, "w", encoding="utf-8") as fh:
                 json.dump(out_data, fh, indent=2)
             print(f"eval report: {args.json_out}")
@@ -669,9 +913,14 @@ def _cmd_hook(args) -> int:
 def _cmd_gateway(args) -> int:
     from .gateway import Gateway
     from .policy import Policy
+    http_bind = getattr(args, "http_bind", None)
+    upstream = getattr(args, "upstream", None)
     backend = _strip_dashes(args.backend)
-    if not backend:
-        print("memwall: gateway needs a backend command after --", file=sys.stderr)
+    if not http_bind and not backend:
+        print("memwall: gateway needs a backend command after -- (or --http HOST:PORT --upstream URL)", file=sys.stderr)
+        return 2
+    if http_bind and not upstream:
+        print("memwall: gateway --http requires --upstream URL", file=sys.stderr)
         return 2
     try:
         profile = None
@@ -683,12 +932,27 @@ def _cmd_gateway(args) -> int:
             policy = resolve(args.policy)
         else:
             policy = Policy(default_block_at=Severity[args.block_at.upper()])
+        if http_bind:
+            from . import http_gateway
+            return http_gateway.serve_http_gateway(
+                http_bind, upstream, state_dir=args.state_dir, policy=policy, profile=profile,
+                judge_enabled=args.judge, judge_model=args.model,
+                judge_provider=args.judge_provider, judge_url=args.judge_url,
+                judge_untrusted=args.judge_untrusted,
+                pin_tools=args.pin_tools or getattr(args, "pin_tools_strict", False) or bool(getattr(args, "lockfile", None)),
+                strict_pins=getattr(args, "pin_tools_strict", False),
+                lockfile_path=getattr(args, "lockfile", None),
+                annotate_reads=args.annotate_reads,
+                allowed_origins=set(getattr(args, "allowed_origin", None) or ()),
+            )
         gateway = Gateway(backend, state_dir=args.state_dir, policy=policy,
                           judge_enabled=args.judge, judge_model=args.model, profile=profile,
                           judge_provider=args.judge_provider, judge_url=args.judge_url,
+                          judge_mode=getattr(args, "judge_mode", "generative"),
                           judge_untrusted=args.judge_untrusted,
-                          pin_tools=args.pin_tools or getattr(args, "pin_tools_strict", False),
+                          pin_tools=args.pin_tools or getattr(args, "pin_tools_strict", False) or bool(getattr(args, "lockfile", None)),
                           strict_pins=getattr(args, "pin_tools_strict", False),
+                          lockfile_path=getattr(args, "lockfile", None),
                           annotate_reads=args.annotate_reads)
         return gateway.run()
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -746,8 +1010,9 @@ def _quarantine_operation(args) -> int:
 
     if args.qcmd == "release":
         backend = _strip_dashes(args.backend)
-        if not backend:
-            print("memwall: release needs the backend command after --", file=sys.stderr)
+        upstream_url = getattr(args, "upstream", None)
+        if not backend and not upstream_url:
+            print("memwall: release needs the backend command after -- (or --upstream URL)", file=sys.stderr)
             return 2
     # The entry lock is held across dispatch and completion, never the journal lock.
     # A crashed process loses its OS lock, but leaves its durable reservation.
@@ -772,19 +1037,19 @@ def _quarantine_operation(args) -> int:
             store.set_status(args.qid, "dropped")
             print(f"dropped {args.qid}")
             return 0
-        return _release_quarantine(store, entry, backend)
+        return _release_quarantine(store, entry, backend, upstream_url=getattr(args, "upstream", None))
 
 
-def _release_quarantine(store, entry, backend) -> int:
+def _release_quarantine(store, entry, backend, *, upstream_url: str = None) -> int:
     import uuid
-    from .mcp_client import MiniClient, successful_tool_result
+    from .mcp_client import HttpMiniClient, MiniClient, successful_tool_result
     qid = entry["qid"]
     attempt = uuid.uuid4().hex
     store.set_status(qid, "releasing", attempt=attempt)
     params = entry["request"]["params"]
     client, dispatched = None, False
     try:
-        client = MiniClient(backend)
+        client = HttpMiniClient(upstream_url) if upstream_url else MiniClient(backend)
         client.initialize()
         dispatched = True  # Set before any request bytes can reach the backend.
         result = client.call_tool(params["name"], params["arguments"])

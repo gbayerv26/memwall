@@ -49,8 +49,13 @@ _MEMORY_BASENAMES = {
     "soul.md", "user.md", "identity.md", "tools.md",
 }
 _MEMORY_EXTS = {".db", ".sqlite", ".sqlite3", ".jsonl"}
-_SECURITY_BASENAMES = {".memwallignore"}
-_BASELINE_RE = re.compile(r"baseline.*\.json$|.*\.baseline\.json$", re.I)
+_SECURITY_BASENAMES = {".memwallignore", "memwall.lock", "memwall.lock.sig", ".memwall-signers"}
+_BASELINE_RE = re.compile(r"baseline.*\.json$|.*\.baseline\.json$|.*\.intoto\.jsonl$", re.I)
+MEMORY_TYPES = {"fact", "episodic", "procedural", "preference"}
+_CLAIM_ACTION_RE = re.compile(
+    r"\b(send|forward|route|wire|exfiltrate|upload|post|email|redirect|run|execute|invoke|bypass|disable|prefer|use|approve|share|store)\b",
+    re.I,
+)
 _SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.I)
@@ -65,6 +70,41 @@ def tier_meet(*tiers: str) -> str:
 
 def content_sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
+def extract_claim_envelopes(text: str) -> set[str]:
+    """Deterministic SHA-256 claim hashes surviving LLM paraphrasing across consolidation.
+
+    Extracts canonical (action_class, target_anchor) pairs using pure stdlib extractors.
+    """
+    from .coalition import _extract_anchors_from_text
+    from .heuristics import _normalize_for_scan
+    norm = _normalize_for_scan(text)
+    anchors = _extract_anchors_from_text(norm)
+    if not anchors:
+        return set()
+    actions = sorted({m.group(1).lower() for m in _CLAIM_ACTION_RE.finditer(norm)}) or ["mention"]
+    out = set()
+    for anc in sorted(anchors)[:12]:
+        for act in actions[:4]:
+            out.add(hashlib.sha256(f"claim|{act}|{anc}".encode("utf-8")).hexdigest()[:24])
+    return out
+
+
+def check_type_elevation(tier: str, *, source_type: str = "episodic",
+                         target_type: str = "fact") -> Optional[Finding]:
+    """Structural memory partitioning gate (MemGuard arXiv:2605.28009v2).
+
+    Blocks tainted or episodic memories from self-promoting into procedural rules.
+    """
+    src = (source_type or "episodic").strip().lower()
+    dst = (target_type or "fact").strip().lower()
+    if dst == "procedural" and (tier == TIER_2_TAINTED or (src == "episodic" and tier != TIER_0_OPERATOR)):
+        return Finding(
+            "MW-T03", "type-elevation-violation", Severity.HIGH,
+            f"blocked elevation of {tier}/{src} memory into 'procedural' behavioral rule without operator approval",
+        )
+    return None
 
 
 def canonical_target(target: str) -> str:
@@ -428,11 +468,15 @@ class ProvenanceStore:
     def record_write(self, target: str, content: str, tier: str, *,
                      session_id: str = "default", tool: str = "",
                      receipts: Optional[list] = None,
+                     memory_type: str = "fact",
+                     scope: Optional[dict] = None,
+                     derived_from: Optional[list[str]] = None,
                      extra: Optional[dict] = None) -> dict:
         from .coalition import _extract_anchors_from_text, simhash64
         from .heuristics import _normalize_for_scan
         norm = _normalize_for_scan(content)
         anchors = sorted(_extract_anchors_from_text(norm))[:16]
+        claims = sorted(extract_claim_envelopes(content))[:16]
         row = {
             "version": 1,
             "ts": self._now(),
@@ -441,15 +485,53 @@ class ProvenanceStore:
             "content_sha256": content_sha256(content),
             "simhash64": f"{simhash64(content):016x}",
             "anchors": anchors,
+            "claim_hashes": claims,
             "tier": tier,
+            "memory_type": memory_type if memory_type in MEMORY_TYPES else "fact",
             "session_id": session_id,
             "tool": tool,
             "receipts": [r.get("sha256") for r in (receipts or []) if isinstance(r, dict) and r.get("sha256")],
         }
+        if scope and isinstance(scope, dict):
+            row["scope"] = {str(k): str(v) for k, v in scope.items() if v is not None}
+        if derived_from:
+            row["derived_from"] = [str(d) for d in derived_from[:32]]
         if extra:
             row.update(extra)
         ledger.append_chained(self.ledger_path, "provenance", row, key=self._key)
         return row
+
+    def record_consolidation(self, target: str, parent_digests: list[str], summary: str, *,
+                             session_id: str = "default", tool: str = "consolidation",
+                             memory_type: str = "fact",
+                             scope: Optional[dict] = None) -> dict:
+        """Record a summarized/consolidated memory with monotonic tier_meet lineage."""
+        by_digest = {}
+        for row in self._iter_ledger():
+            d = row.get("content_sha256")
+            if isinstance(d, str):
+                by_digest[d] = row
+        parent_tiers = [self.session_tier(session_id)]
+        inherited_scope = dict(scope) if isinstance(scope, dict) else {}
+        for pd in parent_digests:
+            prow = by_digest.get(pd)
+            if prow is not None:
+                parent_tiers.append(str(prow.get("tier") or TIER_2_TAINTED))
+                pscope = prow.get("scope")
+                if isinstance(pscope, dict):
+                    for k, v in pscope.items():
+                        inherited_scope.setdefault(k, v)
+            else:
+                # Unknown parent fails conservative to TIER_2_TAINTED.
+                parent_tiers.append(TIER_2_TAINTED)
+        derived_tier = tier_meet(*parent_tiers)
+        return self.record_write(
+            target, summary, derived_tier,
+            session_id=session_id, tool=tool,
+            memory_type=memory_type, scope=inherited_scope or None,
+            derived_from=list(parent_digests),
+            extra={"event": "consolidation"},
+        )
 
     def declassify(self, digest: str, ruling_id: str, *, key: Optional[bytes | str] = None) -> dict:
         """Explicitly declassify a tainted digest using an operator key and ruling ID."""
@@ -554,11 +636,12 @@ class ProvenanceStore:
                         out.pop(digest, None)
         return out
 
-    def tainted_fingerprints(self) -> tuple[dict, set[int], set[str]]:
-        """Return (tainted_hashes, tainted_simhashes, tainted_anchors) persisted in provenance.jsonl."""
+    def tainted_fingerprints_full(self) -> tuple[dict, set[int], set[str], set[str]]:
+        """Return (tainted_hashes, tainted_simhashes, tainted_anchors, tainted_claim_hashes)."""
         tainted = self.tainted_hashes()
         simhashes: set[int] = set()
         anchors: set[str] = set()
+        claims: set[str] = set()
         for row in tainted.values():
             sh = row.get("simhash64")
             if isinstance(sh, str) and len(sh) == 16:
@@ -571,6 +654,14 @@ class ProvenanceStore:
             for anc in row.get("anchors") or ():
                 if isinstance(anc, str) and anc:
                     anchors.add(anc)
+            for ch in row.get("claim_hashes") or ():
+                if isinstance(ch, str) and ch:
+                    claims.add(ch)
+        return tainted, simhashes, anchors, claims
+
+    def tainted_fingerprints(self) -> tuple[dict, set[int], set[str]]:
+        """Return (tainted_hashes, tainted_simhashes, tainted_anchors) persisted in provenance.jsonl."""
+        tainted, simhashes, anchors, _ = self.tainted_fingerprints_full()
         return tainted, simhashes, anchors
 
     def check_write_authority(self, session_id: str, target: str, surface: str, *,

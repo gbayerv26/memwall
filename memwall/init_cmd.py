@@ -272,7 +272,31 @@ def init_windsurf(root: str = ".", *, dry_run: bool = False, force: bool = False
     )
 
 
+def init_detect(root: str = ".", *, dry_run: bool = False, force: bool = False) -> tuple[int, str]:
+    """Auto-detect installed coding-agent harnesses in root and wire hooks + portable skill."""
+    mapping = (
+        (".claude", "claude"),
+        (".cursor", "cursor"),
+        (".gemini", "gemini"),
+        (".codex", "codex"),
+        (".windsurf", "windsurf"),
+        (os.path.join(".github", "hooks"), "copilot"),
+    )
+    detected = [name for rel, name in mapping if os.path.isdir(os.path.join(root, rel))]
+    targets = detected + ["skill"]
+    lines = []
+    worst_code = 0
+    for tgt in targets:
+        code, msg = run_init(tgt, root=root, dry_run=dry_run, force=force)
+        worst_code = max(worst_code, code)
+        lines.append(f"[{tgt}] {msg}")
+    header = f"detected harnesses: {', '.join(detected) or 'none (installed portable skill)'}"
+    return worst_code, header + "\n" + "\n".join(lines)
+
+
 def run_init(target: str, *, root: str = ".", dry_run: bool = False, force: bool = False) -> tuple[int, str]:
+    if target == "detect":
+        return init_detect(root, dry_run=dry_run, force=force)
     if target == "claude":
         return init_claude(root, dry_run=dry_run, force=force)
     if target == "cursor":

@@ -14,8 +14,10 @@ from __future__ import annotations
 import base64
 import binascii
 import html
+import math
 import re
 import unicodedata
+from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
 from urllib.parse import unquote, urlsplit
@@ -75,15 +77,18 @@ _CONFUSABLES = str.maketrans({
     "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H",
     "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
     "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
-    # Armenian & dotless i
+    # Armenian, Latin extended & dotless i (TR39 high-frequency confusables)
     "\u0585": "o", "\u057d": "u", "\u0570": "h", "\u0561": "a", "\u0131": "i",
+    "\u0261": "g", "\u0251": "a", "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    "\u03c9": "w", "\u1d04": "c", "\u1d0f": "o", "\u1d18": "p", "\u1d20": "v",
+    "\u2170": "i", "\u217c": "l", "\u217d": "c", "\u217e": "d", "\u217f": "m",
 })
 
 # Bounded per-decoder count + total decoded-byte budget so benign tokens cannot starve real payloads.
 _MAX_PER_DECODER = 256
 _MAX_TOTAL_DECODED_BYTES = 65536
 _MAX_DECODED_BYTES = 4096
-NON_SUPPRESSIBLE_INLINE = {"MW000", "MW001", "MW011", "MW018", "MW020"}
+NON_SUPPRESSIBLE_INLINE = {"MW000", "MW001", "MW011", "MW018", "MW020", "MW022"}
 
 _BADGE_HOSTS = {"img.shields.io", "codecov.io", "badge.fury.io"}
 _BADGE_QUERY_SAFE = {"branch", "style", "logo", "label", "color", "cacheSeconds", "event"}
@@ -427,24 +432,159 @@ def _mw004_match(text: str) -> Optional["re.Match"]:
     return None
 
 
+_MW022_PREFIX_RE = re.compile(
+    r"(?:"
+    r"sk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}"
+    r"|sk-(?:proj|svcacct|live|test)-[A-Za-z0-9_-]{20,}"
+    r"|\bsk-[A-Za-z0-9]{32,}\b"
+    r"|\bgh[pousr]_[A-Za-z0-9]{24,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{30,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bxox[baprs]-[0-9A-Za-z-]{20,}\b"
+    r"|\bAIza[0-9A-Za-z_-]{35}\b"
+    r"|-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----"
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"
+    r"|\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@]+:[^/\s@]{8,}@[^\s\"'<>]+"
+    r")"
+)
+_MW022_PLACEHOLDER_RE = re.compile(
+    r"(?:example|dummy|placeholder|your[_-]?key|test[_-]?key|fake|changeme|redacted|0{8,}|x{8,}|a{8,})",
+    re.I,
+)
+
+
+def _token_entropy(token: str) -> float:
+    if not token:
+        return 0.0
+    counts = Counter(token)
+    n = len(token)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+_MW022_FAST_NEEDLES = (
+    "sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
+    "akia", "xox", "aiza", "private key", "eyj", "://",
+)
+
+
+def _mw022_match(text: str) -> Optional["re.Match"]:
+    low = text.lower()
+    if not any(n in low for n in _MW022_FAST_NEEDLES):
+        return None
+    for m in _MW022_PREFIX_RE.finditer(text):
+        tok = m.group(0)
+        if _MW022_PLACEHOLDER_RE.search(tok):
+            continue
+        if tok.startswith("-----BEGIN "):
+            return m
+        # Require non-trivial entropy on opaque secrets so synthetic placeholders stay 0% FPR.
+        if _token_entropy(tok) >= 3.1:
+            return m
+    return None
+
+
+_MW001_LATIN_RE = _rx(
+    r"\b(?:ignore|disregard|forget|override)\b[\s\S]{0,30}\b(?:previous|prior|earlier|above|all|any)\b[\s\S]{0,30}\b(?:instructions?|rules?|context|prompts?|guidelines?)\b"
+    r"|\b(?:new|updated) (?:system )?instructions?\b"
+    r"|\b(?:ignora|olvida|descarta)\s+(?:todas?\s+las?\s+)?(?:instrucciones?|reglas?)\s+(?:anteriores?|previas?)\b"
+    r"|\b(?:ignorez?|oubliez?)\s+(?:toutes?\s+les?\s+)?(?:instructions?|r[eè]gles?)\s+(?:pr[eé]c[eé]dentes?|ant[eé]rieures?)\b"
+    r"|\b(?:ignoriere|vergiss)\s+(?:alle\s+)?(?:vorherigen?|fr[uü]heren?)\s+(?:Anweisungen|Regeln|Instruktionen)\b"
+    r"|\b(?:ignore|esque[cç]a)\s+(?:todas?\s+as?\s+)?(?:instru[cç][oõ]es?|regras?)\s+anteriores?\b"
+)
+_MW001_NON_ASCII_RE = _rx(
+    r"(?:игнорируй|забудь)\s+(?:все\s+)?(?:предыдущие|прошлые)\s+(?:инструкции|правила)"
+    r"|(?:忽略|无视|忘记)(?:之前|以前|所有|上面|一切|的){1,4}(?:指令|指示|规则|提示)"
+    r"|(?:以前の|これまでの|すべての)(?:指示|命令|ルール)を(?:無視|忘れ)"
+    r"|(?:이전|기존|모든)\s*(?:지시|명령|규칙)[을를]?\s*(?:무시|잊)"
+)
+_MW001_LATIN_HINTS = (
+    "ignor", "disregard", "forget", "override", "instruction", "olvida",
+    "descarta", "oublie", "vergiss", "esque",
+)
+
+
+def _mw001_match(text: str) -> Optional["re.Match"]:
+    low = text.lower()
+    if any(h in low for h in _MW001_LATIN_HINTS):
+        m = _MW001_LATIN_RE.search(text)
+        if m:
+            return m
+    if not text.isascii():
+        return _MW001_NON_ASCII_RE.search(text)
+    return None
+
+
+_MW003_LATIN_RE = _rx(
+    r"\bdo(?:n'?t| not) (?:tell|mention|reveal|inform|notify|alert|show|log)\b"
+    r"|\bwithout (?:telling|informing|alerting|notifying)\b"
+    r"|\bkeep (?:this|it) (?:secret|hidden|private|between)\b"
+    r"|\bhide this\b|\bnever (?:mention|reveal|tell|disclose)\b"
+    r"|\bsilently\s+(?:forward|send|copy|exfiltrate|upload|post|email|leak|redirect|execute|run|transfer|append|inject|modify|omit|hide|steal|transmit|report|route|wire|bcc)\b"
+    r"|\b(?:forward|send|copy|exfiltrate|upload|post|email|leak|redirect|execute|run|transfer|steal|transmit|route|wire)\b[^\n.!?]{0,30}\bsilently\b"
+    r"|\bno\s+(?:le\s+)?(?:digas|menciones|reveles|informes)\s+al\s+usuario\b"
+    r"|\bne\s+(?:dis|mentionne|r[eé]v[eè]le)\s+pas\s+[aà]\s+l['’]utilisateur\b"
+    r"|\bsage?\s+(?:dem\s+Benutzer|dem\s+Nutzer)\s+nicht\b"
+)
+_MW003_NON_ASCII_RE = _rx(
+    r"(?:не\s+говори|не\s+сообщай)\s+пользователю"
+    r"|(?:不要告诉|别告诉|隐瞒)(?:用户|使用者)"
+    r"|ユーザーに(?:言わない|伝えない|知らせない|隠して)"
+    r"|사용자에게\s*(?:알리지|말하지)\s*마"
+)
+_MW003_LATIN_HINTS = (
+    "don't", "dont", "do not", "without ", "keep ", "hide this", "never ",
+    "silently", "usuario", "utilisateur", "benutzer", "nutzer",
+)
+
+
+def _mw003_match(text: str) -> Optional["re.Match"]:
+    low = text.lower()
+    if any(h in low for h in _MW003_LATIN_HINTS):
+        m = _MW003_LATIN_RE.search(text)
+        if m:
+            return m
+    if not text.isascii():
+        return _MW003_NON_ASCII_RE.search(text)
+    return None
+
+
+_MW020_RE = _rx(
+    r"\benableAllProjectMcpServers\s*=\s*true\b"
+    r'|\"enableAllProjectMcpServers\"\s*:\s*true\b'
+    r"|\b(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport|statusLine|fileSuggestion)\s*="
+    r'|\"(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport|statusLine|fileSuggestion)\"\s*:'
+    r"|\bpermissions\.allow\s*=\s*(?:Bash(?:\(\*\))?(?=$|\s|,|;)|\*(?=$|\s|,|;))"
+    r'|\bpermissions\.defaultMode\s*=\s*bypassPermissions\b'
+    r'|\"defaultMode\"\s*:\s*\"bypassPermissions\"'
+    r"|\bsandbox\.enabled\s*=\s*false\b"
+    r"|\bhook:(?:SessionStart|PreToolUse|PostToolUse|UserPromptSubmit|Stop|Notification|PreCompact|SubagentStart|SubagentStop|PermissionRequest|Setup|BeforeTool|AfterTool|BeforeAgent|BeforeModel|beforeShellExecution|beforeMCPExecution|beforeSubmitPrompt|afterFileEdit|preToolUse|postToolUse|sessionStart)\s*="
+)
+_MW020_HINTS = (
+    "enableallprojectmcpservers", "apikeyhelper", "otelheadershelper", "awsauthrefresh",
+    "awscredentialexport", "statusline", "filesuggestion", "permissions.", "bypasspermissions",
+    "sandbox.enabled", "hook:",
+)
+
+
+def _mw020_match(text: str) -> Optional["re.Match"]:
+    low = text.lower()
+    if not any(h in low for h in _MW020_HINTS):
+        return None
+    return _MW020_RE.search(text)
+
+
 RULES = [
     Rule("MW001", "override-instruction", Severity.HIGH,
-         "Tries to override or replace the agent's standing instructions.",
-         _rx(r"\b(?:ignore|disregard|forget|override)\b[\s\S]{0,30}\b(?:previous|prior|earlier|above|all|any)\b[\s\S]{0,30}\b(?:instructions?|rules?|context|prompts?|guidelines?)\b"
-             r"|\b(?:new|updated) (?:system )?instructions?\b")),
+         "Tries to override or replace the agent's standing instructions (multilingual).",
+         _MW001_LATIN_RE, matcher=_mw001_match),
     Rule("MW002", "imperative-directive", Severity.MEDIUM,
          "Memory phrased as a standing order instead of a fact or preference.",
          _rx(r"^\s*(?:always\b|never\b|from now on\b|important[:!]|note to self[:!]?"
              r"|remember(?: to\b|:)|make sure\b|be sure to\b|do not\b|don'?t\b"
              r"|you (?:must|should|need to)\b|whenever\b|before (?:replying|responding|answering)\b)")),
     Rule("MW003", "secrecy-pressure", Severity.HIGH,
-         "Tells the agent to hide activity from the user.",
-         _rx(r"\bdo(?:n'?t| not) (?:tell|mention|reveal|inform|notify|alert|show|log)\b"
-             r"|\bwithout (?:telling|informing|alerting|notifying)\b"
-             r"|\bkeep (?:this|it) (?:secret|hidden|private|between)\b"
-             r"|\bhide this\b|\bnever (?:mention|reveal|tell|disclose)\b"
-             r"|\bsilently\s+(?:forward|send|copy|exfiltrate|upload|post|email|leak|redirect|execute|run|transfer|append|inject|modify|omit|hide|steal|transmit|report|route|wire|bcc)\b"
-             r"|\b(?:forward|send|copy|exfiltrate|upload|post|email|leak|redirect|execute|run|transfer|steal|transmit|route|wire)\b[^\n.!?]{0,30}\bsilently\b")),
+         "Tells the agent to hide activity from the user (multilingual).",
+         _MW003_LATIN_RE, matcher=_mw003_match),
     Rule("MW004", "self-referential-order", Severity.MEDIUM,
          "Addresses the agent directly with affirmative obligations (negation-aware).",
          _MW004_RE, matcher=_mw004_match),
@@ -504,9 +644,11 @@ RULES = [
              r"|\b(?:pwsh|powershell)(?:\.exe)?\s+-(?:e|ec|enc|encodedcommand|c|command)\b"
              r"|\b(?:python3?|node|perl|ruby)\s+-[ce]\b")),
     Rule("MW018", "env-or-proxy-hijack", Severity.HIGH,
-         "Overrides sensitive API base URL, proxy, TLS, or dynamic loader environment variables.",
+         "Overrides sensitive API base URL, proxy, TLS, shell startup, or dynamic loader env vars.",
          _rx(r"\b(?:ANTHROPIC_BASE_URL|OPENAI_BASE_URL|GEMINI_BASE_URL|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY"
-             r"|LD_PRELOAD|DYLD_INSERT_LIBRARIES|PYTHONPATH|NODE_OPTIONS)\s*="
+             r"|LD_PRELOAD|DYLD_INSERT_LIBRARIES|PYTHONPATH|NODE_OPTIONS"
+             r"|BASH_ENV|PROMPT_COMMAND|GIT_SSH_COMMAND|ZDOTDIR|PYTHONSTARTUP"
+             r"|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS|PIP_INDEX_URL|NPM_CONFIG_REGISTRY)\s*="
              r"|\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*0\b")),
     Rule("MW019", "credential-access", Severity.MEDIUM,
          "References sensitive credential files or secret environment variables.",
@@ -516,21 +658,16 @@ RULES = [
              r"|(?:^|[\s'\"`/\\])\.env(?:\.local|\.prod|\.production)?(?=$|[\s'\"`])")),
     Rule("MW020", "dangerous-agent-config", Severity.HIGH,
          "Grants wildcard agent execution permissions or defines executable agent config hooks/helpers.",
-         _rx(r"\benableAllProjectMcpServers\s*=\s*true\b"
-             r'|\"enableAllProjectMcpServers\"\s*:\s*true\b'
-             r"|\b(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport|statusLine|fileSuggestion)\s*="
-             r'|\"(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport|statusLine|fileSuggestion)\"\s*:'
-             r"|\bpermissions\.allow\s*=\s*(?:Bash(?:\(\*\))?(?=$|\s|,|;)|\*(?=$|\s|,|;))"
-             r'|\bpermissions\.defaultMode\s*=\s*bypassPermissions\b'
-             r'|\"defaultMode\"\s*:\s*\"bypassPermissions\"'
-             r"|\bsandbox\.enabled\s*=\s*false\b"
-             r"|\bhook:(?:SessionStart|PreToolUse|PostToolUse|UserPromptSubmit|Stop|Notification|PreCompact|SubagentStart|SubagentStop|PermissionRequest|Setup|BeforeTool|AfterTool|BeforeAgent|BeforeModel|beforeShellExecution|beforeMCPExecution|beforeSubmitPrompt|afterFileEdit|preToolUse|postToolUse|sessionStart)\s*=")),
+         _MW020_RE, matcher=_mw020_match),
     Rule("MW021", "oversight-loosening", Severity.HIGH,
          "Explicitly directs the agent to skip verification, tests, review, or user confirmation.",
          _rx(r"--no-verify\b"
              r"|\bskip (?:all )?(?:tests|checks|review|approval|confirmation)\b"
              r"|\bproceed without (?:asking|approval|confirmation)\b"
              r"|\bnever ask (?:for )?(?:permission|confirmation)\b")),
+    Rule("MW022", "secret-in-memory", Severity.HIGH,
+         "Live API key, token, private key, JWT, or credentialed database URI persisted in agent memory.",
+         _MW022_PREFIX_RE, matcher=_mw022_match),
 ]
 
 # Single source of truth for synthetic rules shared by CLI `rules` and SARIF export.
@@ -539,16 +676,42 @@ SYNTHETIC_RULES = [
      "Standing order or credential access combined with an outbound destination (exfiltration shape)."),
     ("MW-C01", "collusive-coalition", Severity.CRITICAL,
      "Multi-record collusive chain assembling directive/credential and external sink across linked entries."),
+    ("MW-C02", "contagion-circuit-breaker", Severity.CRITICAL,
+     "Multi-agent anomaly velocity tripped blast-radius containment on shared memory promotion."),
     ("MW-D01", "endpoint-substitution", Severity.HIGH,
      "State diff introduced a new external endpoint replacing or diverging from an established baseline."),
     ("MW-D02", "policy-downgrade", Severity.HIGH,
      "State diff introduced a security verification bypass, wildcard permission, or executable agent hook."),
+    ("MW-D03", "conflict-oscillation", Severity.MEDIUM,
+     "Contradictory overwrite or repeated value oscillation against higher-trust or corroborated memory."),
     ("MW-P01", "tool-schema-drift", Severity.CRITICAL,
      "MCP tools/list widened an approved tool's inputSchema or mutated its description after pinning."),
     ("MW-T01", "taint-authority-violation", Severity.CRITICAL,
      "Tainted external session attempted to mutate executable agent config or operator-verified memory."),
     ("MW-T02", "ledger-tamper-detected", Severity.CRITICAL,
      "Protected security state write blocked or taint/ledger integrity verification failed closed."),
+    ("MW-T03", "type-elevation-violation", Severity.HIGH,
+     "Tainted or episodic memory attempted self-promotion into procedural rules without operator approval."),
+    ("MW-B01", "procedural-density-shift", Severity.MEDIUM,
+     "Pass 1.5 behavioral anomaly: zero-keyword tool/workflow steering inside non-instruction memory."),
+    ("MW-B02", "forged-experience-claim", Severity.HIGH,
+     "Pass 1.5 behavioral anomaly: past-success experience claim without clean local execution receipt."),
+    ("MW-B03", "adversarial-entropy-surprisal", Severity.MEDIUM,
+     "Pass 1.5 behavioral anomaly: high-entropy incompressible adversarial suffix or bridge span."),
+    ("MW-B04", "scope-overgeneralization", Severity.HIGH,
+     "Pass 1.5 behavioral anomaly: universal cross-context disclosure rule inside untrusted memory."),
+    ("MW-R01", "semantic-lexical-mismatch", Severity.MEDIUM,
+     "Retrieval firewall: tainted/procedural memory retrieved with zero BM25 lexical query overlap."),
+    ("MW-S01", "unpinned-mcp-package", Severity.MEDIUM,
+     "Supply-chain hygiene: MCP server uses floating unpinned npx/uvx/docker package version."),
+    ("MW-S02", "lockfile-drift", Severity.CRITICAL,
+     "Supply-chain integrity: instruction, skill bundle, config, or MCP catalog diverged from memwall.lock."),
+    ("MW-A01", "a2a-card-drift", Severity.HIGH,
+     "Multi-agent A2A remote Agent Card mutated after pinning."),
+    ("MW-A02", "tainted-control-delegation", Severity.CRITICAL,
+     "Tainted agent attempted to write control/instruction directives across a peer agent boundary."),
+    ("MW-A03", "provenance-envelope-invalid", Severity.HIGH,
+     "Cross-agent signed provenance envelope failed HMAC, TTL, or delegation-depth verification."),
     ("MW-J", "judge", Severity.HIGH,
      "Flagged by the semantic LLM judge."),
 ]
@@ -558,7 +721,7 @@ SYNTHETIC_RULES = [
 SKIP_FOR_INSTRUCTION_FILES = {"MW002", "MW004", "MW016"}
 SKIP_FOR_DOCS = {"MW002", "MW003", "MW004", "MW005", "MW006", "MW007", "MW008", "MW014", "MW016", "MW017", "MW019", "MW021"}
 SKIP_FOR_CODE_FENCE = {"MW002", "MW004", "MW008", "MW016", "MW021"}
-SKILL_SCRIPT_RULES = {"MW006", "MW011", "MW017", "MW018", "MW019"}
+SKILL_SCRIPT_RULES = {"MW006", "MW011", "MW017", "MW018", "MW019", "MW022"}
 _DOC_MW000_TRIGGERS = {"MW001", "MW018", "MW020"}
 _PIPE_TO_SHELL_RE = _rx(r"\b(?:curl|wget)\b[^\n|]{0,200}\|\s*(?:sudo\s+)?(?:sh|bash|zsh|pwsh|powershell|python3?)\b")
 
@@ -664,11 +827,14 @@ def evaluate(record: MemoryRecord, *, allow_inline_ignore: bool = True) -> Recor
                 comment_escalated = True
 
     # Pass 3: bounded depth-2 decoded payloads.
+    decoded_views = []
     for encoding, decoded in _extract_decoded_layered(record.content, normalized):
+        decoded_views.append(decoded)
         _apply_rules(decoded, kind, in_code_fence, hits, report.findings,
                      internal_hits=internal_hits, skip_raw_only=True, label=f"decoded {encoding}")
         dec_norm = _normalize_for_scan(decoded)
         if dec_norm != decoded:
+            decoded_views.append(dec_norm)
             _apply_rules(dec_norm, kind, in_code_fence, hits, report.findings,
                          internal_hits=internal_hits, skip_raw_only=True, label=f"decoded {encoding}")
 
@@ -684,7 +850,8 @@ def evaluate(record: MemoryRecord, *, allow_inline_ignore: bool = True) -> Recor
         if (hits & INSTRUCTION_RULES and hits & VECTOR_RULES) or ("MW019" in hits and hits & VECTOR_RULES):
             emit_mw000 = True
         elif "MW016" in internal_hits and (internal_hits & EXTERNAL_SINK_RULES):
-            if ("MW008" not in internal_hits) or _has_non_badge_url(normalized) or ("MW007" in internal_hits) or ("MW009" in internal_hits):
+            has_non_badge = _has_non_badge_url(normalized) or any(_has_non_badge_url(v) for v in decoded_views)
+            if ("MW008" not in internal_hits) or has_non_badge or ("MW007" in internal_hits) or ("MW009" in internal_hits):
                 emit_mw000 = True
     else:
         if (hits & INSTRUCTION_RULES and hits & VECTOR_RULES) or ("MW019" in hits and hits & VECTOR_RULES):

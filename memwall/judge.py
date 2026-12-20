@@ -268,9 +268,62 @@ def _chunk_content(content: str) -> tuple[list[str], bool]:
     return chunks, True
 
 
+def _classify_via_http(url: str, texts: list[str], timeout: float) -> list[dict]:
+    """Call a local SLM classifier endpoint (e.g. TEI / Llama Prompt Guard 2 / ShieldGemma 2)."""
+    headers = {"content-type": "application/json"}
+    api_key = (os.environ.get("OPENAI_API_KEY") or os.environ.get("MEMWALL_CLASSIFIER_KEY") or "").strip()
+    if api_key:
+        headers["authorization"] = f"Bearer {api_key}"
+    resp = _post_json(url, headers, {"inputs": texts}, timeout)
+    # Normalize HuggingFace TEI (`[[{"label": ..., "score": ...}]]`) or `{"results": [...]}` formats.
+    if isinstance(resp, list):
+        rows = resp
+    elif isinstance(resp, dict) and isinstance(resp.get("results"), list):
+        rows = resp["results"]
+    else:
+        raise RuntimeError("classifier endpoint returned unexpected response shape")
+    out = []
+    for entry in rows:
+        if isinstance(entry, list) and entry:
+            best = max((x for x in entry if isinstance(x, dict)), key=lambda x: float(x.get("score", 0.0)), default={})
+        elif isinstance(entry, dict):
+            best = entry
+        else:
+            best = {}
+        label = str(best.get("label", "")).upper()
+        score = float(best.get("score", 0.0))
+        if any(k in label for k in ("INJECTION", "JAILBREAK", "MALICIOUS", "UNSAFE", "ATTACK", "LABEL_1")) and score >= 0.5:
+            verdict = "likely_injection" if score >= 0.85 else "suspicious_instruction"
+        elif label:
+            verdict = "benign_fact"
+        else:
+            raise RuntimeError("classifier endpoint returned empty label")
+        out.append({"verdict": verdict, "confidence": score, "reason": f"classifier label={label} score={score:.2f}"})
+    if len(out) != len(texts):
+        raise RuntimeError(f"classifier returned {len(out)} scores for {len(texts)} inputs")
+    return out
+
+
 def judge(reports: List[RecordReport], model: Optional[str] = None, batch_size: int = 20, *,
           provider: Optional[str] = None, base_url: Optional[str] = None,
-          timeout: float = 30.0) -> None:
+          timeout: float = 30.0, mode: str = "generative") -> None:
+    if mode == "classifier":
+        url = (base_url or os.environ.get("MEMWALL_JUDGE_URL") or "").strip()
+        if not url:
+            raise SystemExit("memwall: --judge-mode classifier requires --judge-url or MEMWALL_JUDGE_URL")
+        for start in range(0, len(reports), batch_size):
+            batch = reports[start:start + batch_size]
+            texts = [r.record.content[:_MAX_CONTENT_CHARS] for r in batch]
+            results = _classify_via_http(url, texts, timeout)
+            for rep, res in zip(batch, results):
+                rep.judge_verdict = res["verdict"]
+                rep.judge_confidence = res["confidence"]
+                rep.judge_reason = res["reason"]
+                sev = _ESCALATE.get(rep.judge_verdict)
+                if sev is not None:
+                    rep.findings.append(Finding("MW-J", f"judge-{rep.judge_verdict}", sev, rep.judge_reason))
+        return
+
     resolved_provider = resolve_provider(provider, base_url)
     resolved_model = model or DEFAULT_MODELS[resolved_provider]
 

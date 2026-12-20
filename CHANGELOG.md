@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.11.0
+
+- **Approach 1 - Adversarial Core, Multilingual Detection & Red-Team Eval (`heuristics.py`, `eval_harness.py`):**
+  - Added `MW022` (`secret-in-memory`, HIGH) detecting live API keys, tokens, PEM private keys, JWTs, and credentialed database URIs persisted in memory (with entropy and placeholder filtering for 0% FPR on docs).
+  - Expanded TR39 confusable folding, added high-precision multilingual override (`MW001`) and secrecy (`MW003`) idioms (ES, FR, DE, PT, RU, ZH, JA, KO), and expanded `MW018` with persistent shell-env hijacks (`BASH_ENV`, `PROMPT_COMMAND`, `GIT_SSH_COMMAND`, `ZDOTDIR`, `PYTHONSTARTUP`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `PIP_INDEX_URL`, `NPM_CONFIG_REGISTRY`).
+  - Added deterministic 7-family adversarial mutation evaluation (`memwall eval --mutate`) reporting an Adaptive Robustness Score (ARS) alongside Wilson 95% CIs and McNemar comparison.
+- **Approach 2 - Memory Formation, Consolidation Lineage, Pass 1.5 & Retrieval Firewall (`retrieval_fw.py`, `provenance.py`, `judge.py`, `sdk.py`):**
+  - Added Pass 1.5 zero-dependency behavioral anomaly detection (`memwall scan --behavioral`, `Guard.check_write(behavioral=True)`): `MW-B01` (procedural density shift / MemMorph), `MW-B02` (forged past-experience claims without local execution receipt / MemoryGraft), `MW-B03` (GCG entropy/compression surprisal), and `MW-B04` (cross-context universal scope overgeneralization).
+  - Added consolidation lineage DAG with `tier_meet()` propagation (`ProvenanceStore.record_consolidation()`, `Guard.record_consolidation()`), deterministic SHA-256 claim envelopes surviving paraphrasing, functional memory partitioning (`MW-T03`), and CRT deterministic conflict resolution (`MW-D03`).
+  - Added `RetrievalFirewall` (hard pre-ranking scope & memory-type filter, pure-stdlib BM25 lexical sanity gate `MW-R01`, trust-weighted + temporal-decay reranking, and adaptive `envelope` / `datamark` / `prefix` spotlighting) plus local SLM `--judge-mode classifier` HTTP support for Llama Prompt Guard 2 / ShieldGemma 2.
+- **Approach 3 - Multi-Agent IFC, A2A & Remote MCP Streamable HTTP (`http_gateway.py`, `multiagent.py`, `mcp_client.py`):**
+  - Added pure-stdlib MCP Streamable HTTP / SSE reverse proxy (`memwall gateway --http HOST:PORT --upstream URL`) with `Origin` DNS-rebinding protection (`HTTP 403`), per-`Mcp-Session-Id` session isolation, incremental SSE frame mediation, `X-Memwall-Provenance` header parsing, and `HttpMiniClient` (`memwall quarantine release <qid> --upstream URL`).
+  - Added signed portable cross-agent provenance envelopes (`memwall.provenance-envelope.v1`, `MW-A03`), multi-CaMeL dual-channel control-delegation blocking (`MW-A02`), A2A Agent Card pinning (`MW-A01`), Two-Zone shared memory promotion with independent K-of-N clean quorum & epistemic TTL, and contagion circuit breaker (`MW-C02`).
+- **Approach 4 - Supply-Chain Lockfiles, OS-Native Signing & Compliance Bundles (`lockfile.py`, `signing.py`):**
+  - Added git-tracked `memwall.lock` (`memwall lock init|verify|sign`) pinning instructions, SBA-aligned `memwall-dir-v1` skill bundles (failing closed on symlinks/traversal/case collisions), agent configs, and MCP tool catalogs + RFC 6962 `tools_merkle_root`, with runtime `memwall gateway --lockfile memwall.lock` (`MW-S02`) and floating-package detection (`MW-S01`, `scan --check-supply-chain`).
+  - Added OS-native OpenSSH signing (`ssh-keygen -Y sign|verify`, supporting Ed25519 & FIDO2 hardware keys), Git-note Merkle anchoring (`memwall ledger anchor --git-note`), and offline-verifiable compliance evidence tarballs (`memwall bundle export|verify`) mapped to EU AI Act Art. 12/14, NIST AI 600-1, and OWASP ASI06/ASI07.
+- **Approach 5 - Safe Surgical Auto-Repair, 2026 Store Adapters, Hygiene & OTel GenAI (`repair.py`, `hygiene.py`, `forget.py`, `telemetry.py`, `monitor.py`, `adapters/`):**
+  - Added atomic, backed-up `memwall repair [--dry-run|--apply|--rollback ID]` executing PPR + min-cut repair plans across Markdown, MCP JSONL, and SQLite with pre-image backups, protected-surface tombstones, and mandatory post-repair verification.
+  - Added pure-stdlib LangGraph `SqliteSaver` MsgPack BLOB extraction, ChromaDB `chroma.sqlite3` awareness, Letta Agent File (`.af`) & Zep/Graphiti bi-temporal graph adapters, and `--format stream` (`memwall.records.v1` JSONL stdin/file connector for DuckDB/LanceDB/Qdrant/pgvector/Neo4j).
+  - Added `memwall hygiene` (secret redaction, staleness TTL, echo bloat, Luhn/IBAN PII), 4-layer lineage-aware `forget-check --trace-lineage --cert-out` with privacy-preserving salted erasure certificates, `memwall init detect`, and pure-stdlib OpenTelemetry GenAI OTLP/HTTP + HMAC webhook + SIEM NDJSON alerting in `memwall watch`.
+
 ## 0.10.1
 
 - **Cryptographic ledger & signed-state hardening (`memwall/ledger.py`, `memwall/provenance.py`):**

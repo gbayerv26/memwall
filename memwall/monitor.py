@@ -107,12 +107,65 @@ def run_once(path: str, state_dir: str, fmt: str = "auto") -> Tick:
                 total_findings=total, scanned=len(reports), coverage=coverage)
 
 
+def _stat_signature(path: str) -> tuple:
+    """Lightweight (relpath, mtime_ns, size) stat cache avoiding redundant scans in watch loops."""
+    if os.path.isfile(path):
+        st = os.stat(path)
+        return ((path, st.st_mtime_ns, st.st_size),)
+    sig = []
+    for root, dirs, names in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if d not in adapters.SKIP_DIRS)
+        for name in sorted(names):
+            fp = os.path.join(root, name)
+            try:
+                st = os.stat(fp)
+                sig.append((os.path.relpath(fp, path), st.st_mtime_ns, st.st_size))
+            except OSError:
+                pass
+    return tuple(sig)
+
+
 def watch(path: str, state_dir: str, interval: int, fmt: str = "auto",
-          once: bool = False, on_tick=None, sleep=time.sleep) -> None:
+          once: bool = False, on_tick=None, sleep=time.sleep,
+          jsonl_events: str | None = None, webhook_url: str | None = None,
+          otel_endpoint: str | None = None, emit_repair_plan_dir: str | None = None) -> None:
+    last_stat = None
     while True:
-        tick = run_once(path, state_dir, fmt)
-        if on_tick is not None:
-            on_tick(tick)
+        cur_stat = None if once else _stat_signature(path)
+        if once or cur_stat != last_stat:
+            tick = run_once(path, state_dir, fmt)
+            last_stat = cur_stat
+            if on_tick is not None:
+                on_tick(tick)
+            if tick.new_items:
+                from . import coalition, telemetry
+                for rec, fresh in tick.new_items:
+                    worst = max(f.severity for f in fresh)
+                    rule_ids = sorted({f.rule_id for f in fresh})
+                    ev = {
+                        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "event": "watch_new_finding",
+                        "record_id": rec.id,
+                        "source": rec.source,
+                        "severity": worst.name,
+                        "rules": rule_ids,
+                    }
+                    if jsonl_events:
+                        telemetry.append_siem_jsonl(jsonl_events, ev)
+                    if webhook_url:
+                        telemetry.emit_webhook(webhook_url, ev)
+                    if otel_endpoint:
+                        otel_body = telemetry.build_otel_genai_payload(
+                            "watch_new_finding", source=rec.source, rule_ids=rule_ids, severity=worst.name
+                        )
+                        telemetry.emit_otel_event(otel_endpoint, otel_body)
+                if emit_repair_plan_dir:
+                    os.makedirs(emit_repair_plan_dir, exist_ok=True)
+                    recs = adapters.load(path, fmt)
+                    plan = coalition.plan_repair(scan_records(recs))
+                    plan_path = os.path.join(emit_repair_plan_dir, f"repair-plan-{int(time.time())}.json")
+                    with open(plan_path, "w", encoding="utf-8") as fh:
+                        json.dump(plan, fh, indent=2)
         if once:
             return
         sleep(interval)

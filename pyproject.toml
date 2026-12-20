@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "memwall"
-version = "0.10.1"
+version = "0.11.0"
 description = "Scanner and runtime guard for AI agent memory stores: detects memory poisoning, injected instructions, collusive coalitions, drift, and hygiene issues."
 readme = "README.md"
 license = { text = "MIT" }
