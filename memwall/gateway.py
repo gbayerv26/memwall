@@ -43,8 +43,16 @@ WRITE_TOOL = re.compile(
     r"|memorize|retain|learn|sync|push|register|edit|modify|replace",
     re.I,
 )
-READ_TOOL = re.compile(r"read|search|open|get|list|query|fetch|find", re.I)
-_TAINTED_ORIGINS = {"web", "email", "document", "tool", "unknown"}
+READ_TOOL = re.compile(
+    r"read|search|open|get|list|query|fetch|find|recall|retrieve|lookup|load|select|inspect|graph|nodes|observations",
+    re.I,
+)
+_TAINTED_ORIGINS = {
+    "web", "email", "document", "tool", "unknown",
+    "subagent", "a2a_peer", "remote_agent", "shared_memory",
+}
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?\n])\s+")
+_ALLOWED_META_KEYS = {"origin", "agent_id", "parent_session_id", "delegation_depth", "namespace"}
 
 _CLEARING_VERDICTS = {"benign_fact", "preference", "task_context"}
 _NON_CLEARABLE_RULES = {"MW000", "MW011", "MW020"}
@@ -86,7 +94,8 @@ class Gateway:
                  judge_enabled: bool = False, judge_model: str = None, profile=None,
                  judge_provider: str = None, judge_url: str = None,
                  judge_untrusted: bool = False, pin_tools: bool = False,
-                 annotate_reads: bool = False, session_id: str = None):
+                 strict_pins: bool = False, annotate_reads: bool = False,
+                 session_id: str = None):
         self.backend_cmd = list(backend_cmd)
         self.policy = policy or Policy()
         self.judge_enabled = judge_enabled
@@ -95,6 +104,7 @@ class Gateway:
         self.judge_url = judge_url
         self.judge_untrusted = judge_untrusted
         self.pin_tools = pin_tools
+        self.strict_pins = strict_pins
         self.annotate_reads = annotate_reads
         self.profile = profile
         self.session_id = session_id or os.environ.get("MEMWALL_SESSION_ID") or "gateway"
@@ -184,18 +194,48 @@ class Gateway:
                 store.record_write(tool, text, tier, session_id=self.session_id, tool=tool)
 
     @staticmethod
-    def _is_tainted_text(text: str, tainted: dict, tainted_texts: list[str]) -> bool:
+    def _is_tainted_text(text: str, tainted: dict, tainted_texts: list[str],
+                         tainted_simhashes: set[int] | None = None,
+                         tainted_anchors: set[str] | None = None) -> bool:
         from .provenance import content_sha256
         if content_sha256(text) in tainted:
             return True
-        if tainted_texts and len(text) >= 16:
-            for sample in tainted_texts:
-                if coalition.is_near_duplicate(text, sample):
+        if len(text) >= 16:
+            # Check persisted SimHash and anchor fingerprints (survives gateway restarts).
+            if tainted_simhashes:
+                sh = coalition.simhash64(text)
+                if sh and any(coalition.hamming_distance(sh, ref) <= 10 for ref in tainted_simhashes):
                     return True
+            if tainted_anchors:
+                rec_anchors = coalition._extract_anchors_from_text(text)
+                if rec_anchors & tainted_anchors:
+                    return True
+            if tainted_texts:
+                for sample in tainted_texts:
+                    if coalition.is_near_duplicate(text, sample):
+                        return True
+            # Sentence/clause-level containment catches tainted snippets inside consolidated summaries.
+            if len(text) >= 64:
+                for seg in _SENTENCE_SPLIT_RE.split(text):
+                    seg = seg.strip()
+                    if len(seg) < 24:
+                        continue
+                    if content_sha256(seg) in tainted:
+                        return True
+                    if tainted_simhashes:
+                        seg_sh = coalition.simhash64(seg)
+                        if seg_sh and any(coalition.hamming_distance(seg_sh, ref) <= 10 for ref in tainted_simhashes):
+                            return True
+            # Pass 1 read scan: annotate out-of-band poisoned memories with HIGH/CRITICAL hits.
+            rep = evaluate(MemoryRecord(id="gw:read", content=text, store="gateway-read", source="read"))
+            if rep.max_severity is not None and rep.max_severity >= Severity.HIGH:
+                return True
         return False
 
     @staticmethod
-    def _annotate_payload_strings(value, tainted: dict, tainted_texts: list[str] | None = None):
+    def _annotate_payload_strings(value, tainted: dict, tainted_texts: list[str] | None = None,
+                                  tainted_simhashes: set[int] | None = None,
+                                  tainted_anchors: set[str] | None = None):
         t_texts = tainted_texts or []
         if isinstance(value, str):
             # Parse JSON envelopes FIRST so we annotate leaf values without breaking JSON structure.
@@ -206,25 +246,31 @@ class Gateway:
                 except (ValueError, TypeError):
                     parsed = None
                 if isinstance(parsed, (dict, list)):
-                    updated, changed = Gateway._annotate_json_tree(parsed, tainted, t_texts)
+                    updated, changed = Gateway._annotate_json_tree(
+                        parsed, tainted, t_texts, tainted_simhashes, tainted_anchors
+                    )
                     return json.dumps(updated, ensure_ascii=False) if changed else value
-            if Gateway._is_tainted_text(value, tainted, t_texts):
+            if Gateway._is_tainted_text(value, tainted, t_texts, tainted_simhashes, tainted_anchors):
                 return f"[UNTRUSTED_MEMORY tier=TIER_2_TAINTED]: {value}"
             return value
         return value
 
     @staticmethod
-    def _annotate_json_tree(node, tainted: dict, tainted_texts: list[str] | None = None) -> tuple:
+    def _annotate_json_tree(node, tainted: dict, tainted_texts: list[str] | None = None,
+                            tainted_simhashes: set[int] | None = None,
+                            tainted_anchors: set[str] | None = None) -> tuple:
         t_texts = tainted_texts or []
         if isinstance(node, str):
-            if Gateway._is_tainted_text(node, tainted, t_texts):
+            if Gateway._is_tainted_text(node, tainted, t_texts, tainted_simhashes, tainted_anchors):
                 return f"[UNTRUSTED_MEMORY tier=TIER_2_TAINTED]: {node}", True
             return node, False
         if isinstance(node, list):
             changed = False
             out = []
             for item in node:
-                new_item, item_changed = Gateway._annotate_json_tree(item, tainted, t_texts)
+                new_item, item_changed = Gateway._annotate_json_tree(
+                    item, tainted, t_texts, tainted_simhashes, tainted_anchors
+                )
                 out.append(new_item)
                 changed = changed or item_changed
             return out, changed
@@ -232,7 +278,9 @@ class Gateway:
             changed = False
             out = {}
             for k, v in node.items():
-                new_v, v_changed = Gateway._annotate_json_tree(v, tainted, t_texts)
+                new_v, v_changed = Gateway._annotate_json_tree(
+                    v, tainted, t_texts, tainted_simhashes, tainted_anchors
+                )
                 out[k] = new_v
                 changed = changed or v_changed
             return out, changed
@@ -254,6 +302,11 @@ class Gateway:
             ]
         if not snapshot:
             return []
+        from . import drift
+        small_before = [r.record for r in snapshot if len(r.record.content) <= 32768]
+        small_after = [r for r in proposed_reports if len(r.record.content) <= 32768]
+        if small_before and small_after:
+            drift.detect_state_drift(small_before, small_after)
         if not any(r.findings for r in snapshot) and not any(r.findings for r in proposed_reports):
             return []
         before_snap = [
@@ -302,7 +355,12 @@ class Gateway:
             msg = json.loads(line)
         except (ValueError, UnicodeError):
             return line
-        if not isinstance(msg, dict) or "id" not in msg or "result" not in msg:
+        if not isinstance(msg, dict):
+            return line
+        if msg.get("method") == "notifications/tools/list_changed" and self.pin_tools:
+            self.state.log_event("tools_list_changed", "notifications/tools/list_changed", [])
+            return line
+        if "id" not in msg or "result" not in msg:
             return line
         with self._pending_lock:
             pending = self._pending.pop(msg["id"], None)
@@ -316,7 +374,7 @@ class Gateway:
             if isinstance(tools, list):
                 from .drift import ToolPinStore
                 try:
-                    findings = ToolPinStore(self.state.root).verify_tools_list(tools)
+                    findings = ToolPinStore(self.state.root, strict_pinned=self.strict_pins).verify_tools_list(tools)
                 except Exception as exc:
                     print(f"memwall gateway: tool pin check failed: {exc}", file=sys.stderr, flush=True)
                     err = {"jsonrpc": "2.0", "id": msg["id"],
@@ -332,23 +390,46 @@ class Gateway:
 
         if kind == "read" and self.annotate_reads and isinstance(result, dict):
             from .provenance import ProvenanceStore
-            tainted = ProvenanceStore(self.state.root).tainted_hashes()
+            prov = ProvenanceStore(self.state.root)
+            tainted, t_simhashes, t_anchors = prov.tainted_fingerprints()
             with self._window_lock:
                 tainted_texts = [
                     r.record.content for r in self._window
                     if r.record.metadata.get("origin") in _TAINTED_ORIGINS
                 ]
+            changed = False
             content = result.get("content")
-            if (tainted or tainted_texts) and isinstance(content, list):
-                changed = False
+            if isinstance(content, list):
                 for item in content:
-                    if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
-                        updated = self._annotate_payload_strings(item["text"], tainted, tainted_texts)
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "text" and isinstance(item.get("text"), str):
+                        updated = self._annotate_payload_strings(
+                            item["text"], tainted, tainted_texts, t_simhashes, t_anchors
+                        )
                         if updated != item["text"]:
                             item["text"] = updated
                             changed = True
-                if changed:
-                    return (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
+                    elif item.get("type") == "resource" and isinstance(item.get("resource"), dict):
+                        res = item["resource"]
+                        if isinstance(res.get("text"), str):
+                            updated = self._annotate_payload_strings(
+                                res["text"], tainted, tainted_texts, t_simhashes, t_anchors
+                            )
+                            if updated != res["text"]:
+                                res["text"] = updated
+                                changed = True
+            if isinstance(result.get("structuredContent"), (dict, list)):
+                updated_sc, sc_changed = self._annotate_json_tree(
+                    result["structuredContent"], tainted, tainted_texts, t_simhashes, t_anchors
+                )
+                if sc_changed:
+                    result["structuredContent"] = updated_sc
+                    changed = True
+            if changed:
+                # Close 2-hop memory worm: reading tainted content taints this gateway session.
+                prov.mark_tainted(self.session_id, tool or "read", f"tainted_read:{tool}")
+                return (json.dumps(msg, ensure_ascii=False) + "\n").encode("utf-8")
         return line
 
     def _handle_client(self, raw: bytes) -> None:
@@ -477,9 +558,16 @@ class Gateway:
                     raise ContractError("tool metadata must be an object")
                 if "memwall" in meta:
                     claim = meta["memwall"]
-                    if (not isinstance(claim, dict) or set(claim) - {"origin"}
+                    if (not isinstance(claim, dict) or set(claim) - _ALLOWED_META_KEYS
                             or not isinstance(claim.get("origin", "unknown"), str)):
                         raise ContractError("invalid Memwall origin metadata")
+                    for skey in ("agent_id", "parent_session_id", "namespace"):
+                        if skey in claim and (not isinstance(claim[skey], str) or len(claim[skey]) > 128):
+                            raise ContractError(f"invalid Memwall metadata field '{skey}'")
+                    if "delegation_depth" in claim:
+                        depth = claim["delegation_depth"]
+                        if type(depth) is not int or not (0 <= depth <= 16):
+                            raise ContractError("invalid Memwall delegation_depth (expected int 0..16)")
             arguments = params.get("arguments", {})
             groups = self.profile.extract(tool, arguments)
             original = copy.deepcopy(msg)

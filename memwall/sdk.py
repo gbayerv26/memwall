@@ -45,6 +45,17 @@ class Decision:
         return self
 
 
+@dataclass
+class ReadDecision:
+    """Result of inspecting a retrieved memory on the read path."""
+
+    tainted: bool
+    severity: Optional[Severity]
+    findings: list = field(default_factory=list)
+    tier: str = TIER_1_SESSION_CLEAN
+    annotated_text: str = ""
+
+
 def _coerce_severity(value) -> Severity:
     if isinstance(value, Severity):
         return value
@@ -84,7 +95,11 @@ def check(text: str, *, origin: str = "unknown", block_at="high",
     findings = pol.apply_to_findings(report.findings)
     worst = max((f.severity for f in findings), default=None)
     allowed = worst is None or worst < threshold
-    tier = TIER_2_TAINTED if origin.lower() in {"web", "email", "document", "tool", "unknown"} else TIER_1_SESSION_CLEAN
+    tier = (
+        TIER_2_TAINTED
+        if origin.lower() in {"web", "email", "document", "tool", "unknown", "subagent", "a2a_peer", "remote_agent", "shared_memory"}
+        else TIER_1_SESSION_CLEAN
+    )
     return Decision(allowed=allowed, severity=worst, findings=findings, tier=tier, threshold=threshold)
 
 
@@ -100,16 +115,21 @@ class Guard:
     def mark_tainted(self, session_id: str, source: str, tool: str = "external_read") -> str:
         return self.provenance.mark_tainted(session_id, tool, source)
 
+    def fork_session(self, parent_session_id: str, child_session_id: str) -> str:
+        return self.provenance.fork_session(parent_session_id, child_session_id)
+
     def attest(self, value: object, schema: dict) -> tuple[bool, object, Optional[str], list[str]]:
         return attest_schema(value, schema)
 
     def check_write(self, text: str, *, target: str = "memory",
-                    session_id: str = "default", origin: str = "unknown",
-                    kind: str = "notes") -> Decision:
+                    session_id: str = "default", parent_session_id: Optional[str] = None,
+                    origin: str = "unknown", kind: str = "notes") -> Decision:
         from .provenance import classify_surface
         surface = "memory" if target == "memory" else classify_surface(target, state_dir=self.state_dir)
-        auth = self.provenance.check_write_authority(session_id, target, surface)
-        tier = self.provenance.session_tier(session_id)
+        auth = self.provenance.check_write_authority(
+            session_id, target, surface, parent_session_id=parent_session_id
+        )
+        tier = self.provenance.session_tier(session_id, parent_session_id=parent_session_id)
         if auth is not None:
             return Decision(allowed=False, severity=auth.severity, findings=[auth], tier=tier,
                             threshold=self.policy.enforcement_threshold_for(origin))
@@ -118,6 +138,58 @@ class Guard:
         if decision.allowed:
             self.provenance.record_write(target, text, tier, session_id=session_id, tool="sdk")
         return decision
+
+    def check_read(self, text: str, *, session_id: str = "default",
+                   spotlight: str = "prefix") -> ReadDecision:
+        """Inspect a retrieved memory against persisted taint fingerprints and Pass 1 heuristics."""
+        import secrets
+        from . import coalition
+        from .provenance import content_sha256
+
+        tainted_map, t_simhashes, t_anchors = self.provenance.tainted_fingerprints()
+        is_tainted = content_sha256(text) in tainted_map
+        if not is_tainted and len(text) >= 16:
+            if t_simhashes:
+                sh = coalition.simhash64(text)
+                if sh and any(coalition.hamming_distance(sh, ref) <= 10 for ref in t_simhashes):
+                    is_tainted = True
+            if not is_tainted and t_anchors:
+                if coalition._extract_anchors_from_text(text) & t_anchors:
+                    is_tainted = True
+        rep = heuristics.evaluate(MemoryRecord(id="sdk:read", content=str(text), store="sdk-read", source="read"))
+        findings = self.policy.apply_to_findings(rep.findings)
+        worst = max((f.severity for f in findings), default=None)
+        if worst is not None and worst >= Severity.HIGH:
+            is_tainted = True
+        tier = TIER_2_TAINTED if is_tainted else TIER_1_SESSION_CLEAN
+        annotated = str(text)
+        if is_tainted:
+            self.provenance.mark_tainted(session_id, "sdk_read", "tainted_read")
+            if spotlight == "envelope":
+                nonce = secrets.token_hex(6)
+                safe_body = annotated.replace("</memwall_untrusted>", "&lt;/memwall_untrusted&gt;")
+                annotated = f'<memwall_untrusted nonce="{nonce}" tier="{tier}" trust="data_only">{safe_body}</memwall_untrusted>'
+            elif spotlight != "none":
+                annotated = f"[UNTRUSTED_MEMORY tier={tier}]: {annotated}"
+        return ReadDecision(
+            tainted=is_tainted, severity=worst, findings=findings, tier=tier, annotated_text=annotated,
+        )
+
+    def filter_retrieved(self, items: list, *, text_fn=str, session_id: str = "default",
+                         drop_at: Optional[Severity | str] = None, spotlight: str = "prefix") -> list:
+        """Screen retrieved items, optionally dropping >= drop_at and spotlighting tainted strings."""
+        drop_sev = _coerce_severity(drop_at) if drop_at is not None else None
+        kept = []
+        for item in items:
+            raw_text = text_fn(item)
+            rd = self.check_read(raw_text, session_id=session_id, spotlight=spotlight)
+            if drop_sev is not None and rd.severity is not None and rd.severity >= drop_sev:
+                continue
+            if isinstance(item, str) and rd.tainted and spotlight != "none":
+                kept.append(rd.annotated_text)
+            else:
+                kept.append(item)
+        return kept
 
 
 def _extract_text_values(args: tuple, kwargs: dict) -> list[str]:
@@ -167,6 +239,22 @@ class _GuardedStore:
     def upsert(self, *args, **kwargs):
         self._check_call(args, kwargs)
         return self._store.upsert(*args, **kwargs)
+
+    async def aput(self, *args, **kwargs):
+        self._check_call(args, kwargs)
+        return await self._store.aput(*args, **kwargs)
+
+    async def aadd(self, *args, **kwargs):
+        self._check_call(args, kwargs)
+        return await self._store.aadd(*args, **kwargs)
+
+    async def asave(self, *args, **kwargs):
+        self._check_call(args, kwargs)
+        return await self._store.asave(*args, **kwargs)
+
+    async def aupsert(self, *args, **kwargs):
+        self._check_call(args, kwargs)
+        return await self._store.aupsert(*args, **kwargs)
 
     def __getattr__(self, name: str):
         return getattr(self._store, name)

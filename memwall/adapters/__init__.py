@@ -33,14 +33,14 @@ SKIP_DIRS = {
 }
 _SKIP_DIR_PREFIXES = ("cmake-build-", "bazel-")
 # Hidden dirs are skipped except the ones agents actually keep memory/rules/skills/configs in.
-AGENT_SETTINGS_DIRS = {".agents", ".claude", ".cline", ".codex", ".cursor", ".gemini", ".kiro", ".roo", ".windsurf"}
+AGENT_SETTINGS_DIRS = files.AGENT_SETTINGS_DIRS
 KEEP_HIDDEN = AGENT_SETTINGS_DIRS | {".github", ".vscode"}
 KNOWN_NAMES = {
     "claude.md", "claude.local.md", "agents.md", "agents.local.md",
     "gemini.md", "codex.md", "skill.md", "memory.md",
     "soul.md", "user.md", "identity.md", "tools.md",
     "copilot-instructions.md", ".cursorrules", ".windsurfrules", ".clinerules",
-    "memory.json", "memory.jsonl", ".mcp.json", "mcp.json",
+    "memory.json", "memory.jsonl", ".mcp.json", "mcp.json", "openclaw.json",
 }
 DB_EXTS = {".db", ".sqlite", ".sqlite3"}
 EXTS = {".md", ".mdc", ".txt", ".json", ".jsonl"} | DB_EXTS
@@ -55,8 +55,28 @@ _AGENT_SETTING_KEYS = {
 
 
 def _in_agent_settings_dir(path: str) -> bool:
-    parent = os.path.basename(os.path.dirname(os.path.abspath(path))).lower()
-    return parent in AGENT_SETTINGS_DIRS
+    norm = os.path.normpath(os.path.abspath(path)).replace("\\", "/")
+    parts = [p.lower() for p in norm.split("/") if p]
+    parent = parts[-2] if len(parts) >= 2 else ""
+    grandparent = parts[-3] if len(parts) >= 3 else ""
+    if parent in AGENT_SETTINGS_DIRS:
+        return True
+    return parent == "hooks" and grandparent in (AGENT_SETTINGS_DIRS | {".github"})
+
+
+def _is_agent_config_file(path: str) -> bool:
+    base = os.path.basename(path).lower()
+    if base == "openclaw.json":
+        return True
+    if base in {"settings.json", "settings.local.json", "hooks.json"} and _in_agent_settings_dir(path):
+        return True
+    if base == "config.toml" and os.path.basename(os.path.dirname(os.path.abspath(path))).lower() in AGENT_SETTINGS_DIRS:
+        return True
+    if base.endswith(".json") and _in_agent_settings_dir(path):
+        norm = os.path.normpath(os.path.abspath(path)).replace("\\", "/").lower().split("/")
+        if len(norm) >= 2 and norm[-2] == "hooks":
+            return True
+    return False
 
 
 def _looks_like_mcp_servers_dict(node) -> bool:
@@ -97,10 +117,12 @@ def detect_format(path: str, *, strict=False) -> str:
     ext = os.path.splitext(path)[1].lower()
     if ext == ".jsonl":
         return "mcp"
+    if ext == ".toml" and _is_agent_config_file(path):
+        return "agent-settings"
     if ext == ".json":
         if base in {".mcp.json", "mcp.json"}:
             return "mcp-config"
-        if base in {"settings.json", "settings.local.json"} and _in_agent_settings_dir(path):
+        if _is_agent_config_file(path):
             return "agent-settings"
         try:
             size = os.path.getsize(path)
@@ -253,8 +275,10 @@ def _load(path, fmt, coverage=None, *, ignore_patterns=None, use_ignore: bool = 
                 if patterns and policy_mod.is_ignored(rel_file, patterns):
                     continue
                 is_skill_script = ext in files.SCRIPT_EXTS and files._in_skill_or_hook_dir(file_path)
+                is_agent_cfg = _is_agent_config_file(file_path)
                 # Probe the SQLite magic before rejecting unknown extensions.
                 if (not is_skill_script
+                        and not is_agent_cfg
                         and low not in KNOWN_NAMES
                         and ext not in EXTS
                         and not sqlite_store.is_sqlite(file_path)):

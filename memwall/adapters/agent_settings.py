@@ -7,9 +7,51 @@ server toggles (CVE-2025-59536 / CVE-2026-21852).
 from __future__ import annotations
 
 import json
+import os
+import re
 
 from ..models import MemoryRecord
 from . import mcp_config
+
+
+def _load_toml(path: str) -> dict:
+    """Parse TOML agent configs (.codex/config.toml) via stdlib tomllib or 3.9-3.10 fallback."""
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    try:
+        import tomllib
+        data = tomllib.loads(raw.decode("utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except ImportError:
+        pass
+    # Minimal stdlib fallback for Python 3.9/3.10 flat/table TOML sections.
+    root: dict = {}
+    cur = root
+    for line in raw.decode("utf-8-sig").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            sec = s.strip("[]").strip()
+            cur = root
+            for part in sec.split("."):
+                k = part.strip().strip("\"'")
+                if k:
+                    cur = cur.setdefault(k, {})
+            continue
+        if "=" in s:
+            k, v = s.split("=", 1)
+            key = k.strip().strip("\"'")
+            val = v.split("#", 1)[0].strip()
+            if val.lower() == "true":
+                cur[key] = True
+            elif val.lower() == "false":
+                cur[key] = False
+            elif val.startswith("[") and val.endswith("]"):
+                cur[key] = [x.strip().strip("\"'") for x in val[1:-1].split(",") if x.strip()]
+            else:
+                cur[key] = val.strip("\"'")
+    return root
 
 
 def _extract_hook_commands(node, event_name: str, out: list) -> None:
@@ -38,12 +80,25 @@ def _extract_helper_cmd(val) -> str | None:
 
 
 def load(path: str, *, issue=None) -> list:
-    with open(path, encoding="utf-8-sig") as fh:
-        data = json.load(fh)
+    if os.path.splitext(path)[1].lower() == ".toml":
+        data = _load_toml(path)
+    else:
+        with open(path, encoding="utf-8-sig") as fh:
+            data = json.load(fh)
     if not isinstance(data, dict):
         if issue is not None:
             issue("unsupported_document")
         return []
+    # Normalize Codex TOML keys (`mcp_servers` -> `mcpServers`, `sandbox_mode` -> `sandbox`).
+    if isinstance(data.get("mcp_servers"), dict) and "mcpServers" not in data:
+        data = dict(data)
+        data["mcpServers"] = data["mcp_servers"]
+    if str(data.get("sandbox_mode") or "").lower() in {"danger-full-access", "off", "disabled"} and "sandbox" not in data:
+        data = dict(data)
+        data["sandbox"] = {"enabled": False}
+    if str(data.get("approval_policy") or "").lower() == "never" and "permissions" not in data:
+        data = dict(data)
+        data["permissions"] = {"defaultMode": "bypassPermissions"}
 
     records = []
     meta = {"entity": "agent-settings", "surface": "config"}

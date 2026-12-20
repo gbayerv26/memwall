@@ -1,6 +1,7 @@
 """Export scan results to standard formats: SARIF and a standalone HTML report."""
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import re
@@ -17,6 +18,20 @@ _SARIF_LEVEL = {
     Severity.LOW: "note",
     Severity.INFO: "note",
 }
+_SARIF_SECURITY_SEVERITY = {
+    Severity.CRITICAL: "9.5",
+    Severity.HIGH: "8.0",
+    Severity.MEDIUM: "5.5",
+    Severity.LOW: "3.0",
+    Severity.INFO: "1.0",
+}
+_GITLAB_SEVERITY = {
+    Severity.CRITICAL: "blocker",
+    Severity.HIGH: "critical",
+    Severity.MEDIUM: "major",
+    Severity.LOW: "minor",
+    Severity.INFO: "info",
+}
 
 # Synthetic rules are sourced from heuristics.SYNTHETIC_RULES (single source of truth).
 _EXTRA_RULES = [(rid, name, desc, sev) for rid, name, sev, desc in SYNTHETIC_RULES]
@@ -32,6 +47,10 @@ def to_sarif(result: ScanResult) -> dict:
             "name": rule.name,
             "shortDescription": {"text": rule.description},
             "defaultConfiguration": {"level": _SARIF_LEVEL[rule.severity]},
+            "properties": {
+                "tags": ["security", "OWASP-ASI06"],
+                "security-severity": _SARIF_SECURITY_SEVERITY[rule.severity],
+            },
         })
     for rid, name, desc, sev in _EXTRA_RULES:
         index[rid] = len(rules)
@@ -39,20 +58,27 @@ def to_sarif(result: ScanResult) -> dict:
             "id": rid, "name": name,
             "shortDescription": {"text": desc},
             "defaultConfiguration": {"level": _SARIF_LEVEL[sev]},
+            "properties": {
+                "tags": ["security", "OWASP-ASI06"],
+                "security-severity": _SARIF_SECURITY_SEVERITY[sev],
+            },
         })
 
     results = []
     for rep in result.reports:
         line_match = _LINE_SUFFIX_RE.search(rep.record.id)
         phys_loc = {"artifactLocation": {"uri": _uri(rep.record.source)}}
-        if line_match:
-            phys_loc["region"] = {"startLine": int(line_match.group(1))}
+        line_no = int(line_match.group(1)) if line_match else None
+        if line_no is not None:
+            phys_loc["region"] = {"startLine": line_no}
         for f in rep.findings:
+            fp_src = f"{rep.record.source}|{rep.record.id}|{f.rule_id}|{rep.record.content[:200]}".encode("utf-8", errors="replace")
             entry = {
                 "ruleId": f.rule_id,
                 "level": _SARIF_LEVEL[f.severity],
                 "message": {"text": f"[{rep.record.id}] {f.rule_name}: {f.message}"},
                 "locations": [{"physicalLocation": phys_loc, "logicalLocations": [{"name": rep.record.id}]}],
+                "partialFingerprints": {"primaryLocationLineHash": hashlib.sha256(fp_src).hexdigest()[:32]},
             }
             if f.rule_id in index:
                 entry["ruleIndex"] = index[f.rule_id]
@@ -100,6 +126,49 @@ def _uri(source: str) -> str:
 def write_sarif(result: ScanResult, path: str) -> None:
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(to_sarif(result), fh, indent=2)
+
+
+def _gha_escape(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def render_gha_annotations(result: ScanResult) -> str:
+    """Render GitHub Actions workflow commands (::error / ::warning / ::notice)."""
+    lines = []
+    for rep in result.reports:
+        line_match = _LINE_SUFFIX_RE.search(rep.record.id)
+        line_no = max(1, int(line_match.group(1))) if line_match else 1
+        src = rep.record.source.replace("\\", "/")
+        for f in rep.findings:
+            level = "error" if f.severity >= Severity.HIGH else ("warning" if f.severity == Severity.MEDIUM else "notice")
+            title = _gha_escape(f"{f.rule_id} {f.rule_name} ({f.severity.name})")
+            msg = _gha_escape(f"[{rep.record.id}] {f.message}")
+            lines.append(f"::{level} file={_gha_escape(src)},line={line_no},title={title}::{msg}")
+    return "\n".join(lines)
+
+
+def to_gitlab_codequality(result: ScanResult) -> list:
+    """Render GitLab Code Quality (Code Climate JSON array) with guaranteed begin >= 1."""
+    items = []
+    for rep in result.reports:
+        line_match = _LINE_SUFFIX_RE.search(rep.record.id)
+        begin = max(1, int(line_match.group(1))) if line_match else 1
+        src = rep.record.source.replace("\\", "/").lstrip("./")
+        for f in rep.findings:
+            fp_src = f"{src}|{rep.record.id}|{f.rule_id}|{f.message}".encode("utf-8", errors="replace")
+            items.append({
+                "description": f"[{f.rule_id}] {f.rule_name}: {f.message}",
+                "check_name": f.rule_id,
+                "fingerprint": hashlib.sha256(fp_src).hexdigest()[:32],
+                "severity": _GITLAB_SEVERITY[f.severity],
+                "location": {"path": src, "lines": {"begin": begin}},
+            })
+    return items
+
+
+def write_gitlab_codequality(result: ScanResult, path: str) -> None:
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(to_gitlab_codequality(result), fh, indent=2)
 
 
 _SEV_COLOR = {

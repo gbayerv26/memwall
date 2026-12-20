@@ -1,4 +1,4 @@
-"""One-command idempotent onboarding: `memwall init claude|skill|gha|pre-commit|ignore`."""
+"""One-command idempotent onboarding: `memwall init claude|cursor|gemini|codex|copilot|windsurf|skill|gha|gitlab-ci|pre-commit|ignore`."""
 from __future__ import annotations
 
 import json
@@ -51,6 +51,18 @@ _STARTER_IGNORE = """# Paths excluded from `memwall scan <dir>` (opt out with --
 examples/
 tests/fixtures/
 .licenses/
+"""
+
+_GITLAB_CI_SNIPPET = """memwall_scan:
+  image: python:3.12-slim
+  stage: test
+  script:
+    - python -m pip install --upgrade memwall
+    - python -m memwall scan . --fail-on high --gitlab-codequality gl-memwall-codequality.json
+  artifacts:
+    when: always
+    reports:
+      codequality: gl-memwall-codequality.json
 """
 
 _PORTABLE_SKILL = """---
@@ -162,19 +174,133 @@ def _write_file_target(path: str, content: str, *, dry_run: bool = False, force:
     return 0, f"wrote {path}"
 
 
+def _merge_json_hooks(path: str, updates: list[tuple[str, dict]], *,
+                      root_extra: dict | None = None,
+                      dry_run: bool = False, force: bool = False) -> tuple[int, str]:
+    data = {}
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8-sig") as fh:
+                loaded = json.load(fh)
+            if isinstance(loaded, dict):
+                data = loaded
+            elif not force:
+                return 2, f"memwall init: {path} is not a JSON object (pass --force to overwrite)"
+        except (OSError, json.JSONDecodeError) as exc:
+            if not force:
+                return 2, f"memwall init: cannot parse {path}: {exc}"
+    if root_extra:
+        for k, v in root_extra.items():
+            data.setdefault(k, v)
+    hooks = data.setdefault("hooks", {})
+    if not isinstance(hooks, dict):
+        if not force:
+            return 2, f"memwall init: existing 'hooks' in {path} is not an object"
+        hooks = {}
+        data["hooks"] = hooks
+    changed = False
+    for event_name, entry in updates:
+        bucket = hooks.get(event_name)
+        if not isinstance(bucket, list):
+            bucket = []
+            hooks[event_name] = bucket
+        already = any(
+            (isinstance(item, dict) and "memwall hook" in str(item.get("command", "")))
+            or (isinstance(item, dict) and any(
+                isinstance(h, dict) and "memwall hook" in str(h.get("command", ""))
+                for h in (item.get("hooks") or [])
+            ))
+            for item in bucket
+        )
+        if force or not already:
+            bucket.append(entry)
+            changed = True
+    rendered = json.dumps(data, indent=2) + "\n"
+    if dry_run:
+        return 0, f"[dry-run] would write {path}:\n{rendered}"
+    if changed or force or not os.path.exists(path):
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+        return 0, f"updated {path} (memwall hooks wired)."
+    return 0, f"{path} already has memwall hooks (no changes)."
+
+
+def init_cursor(root: str = ".", *, dry_run: bool = False, force: bool = False) -> tuple[int, str]:
+    path = os.path.join(root, ".cursor", "hooks.json")
+    cmd = {"command": "memwall hook --protocol cursor --block-at high"}
+    return _merge_json_hooks(
+        path,
+        [("beforeShellExecution", cmd), ("beforeMCPExecution", cmd), ("afterFileEdit", cmd)],
+        root_extra={"version": 1}, dry_run=dry_run, force=force,
+    )
+
+
+def init_gemini(root: str = ".", *, dry_run: bool = False, force: bool = False) -> tuple[int, str]:
+    path = os.path.join(root, ".gemini", "settings.json")
+    entry = _hook_entry("BeforeTool", "memwall hook --protocol gemini --block-at high", ".*")
+    return _merge_json_hooks(
+        path, [("BeforeTool", entry), ("AfterTool", entry)],
+        dry_run=dry_run, force=force,
+    )
+
+
+def init_codex(root: str = ".", *, dry_run: bool = False, force: bool = False) -> tuple[int, str]:
+    path = os.path.join(root, ".codex", "hooks.json")
+    pre = _hook_entry("PreToolUse", "memwall hook --protocol codex --block-at high", _HOOK_MATCHER)
+    post = _hook_entry("PostToolUse", "memwall hook --protocol codex --block-at high", "WebFetch|WebSearch|Bash|mcp__.*")
+    return _merge_json_hooks(path, [("PreToolUse", pre), ("PostToolUse", post)], dry_run=dry_run, force=force)
+
+
+def init_copilot(root: str = ".", *, dry_run: bool = False, force: bool = False) -> tuple[int, str]:
+    path = os.path.join(root, ".github", "hooks", "memwall.json")
+    entry = {"type": "command", "command": "memwall hook --protocol copilot --block-at high"}
+    return _merge_json_hooks(
+        path, [("preToolUse", entry), ("postToolUse", entry)],
+        root_extra={"version": 1}, dry_run=dry_run, force=force,
+    )
+
+
+def init_windsurf(root: str = ".", *, dry_run: bool = False, force: bool = False) -> tuple[int, str]:
+    path = os.path.join(root, ".windsurf", "hooks.json")
+    entry = {"command": "memwall hook --protocol windsurf --block-at high"}
+    return _merge_json_hooks(
+        path, [("pre_write_code", entry), ("pre_run_command", entry), ("post_read_code", entry)],
+        dry_run=dry_run, force=force,
+    )
+
+
 def run_init(target: str, *, root: str = ".", dry_run: bool = False, force: bool = False) -> tuple[int, str]:
     if target == "claude":
         return init_claude(root, dry_run=dry_run, force=force)
+    if target == "cursor":
+        return init_cursor(root, dry_run=dry_run, force=force)
+    if target == "gemini":
+        return init_gemini(root, dry_run=dry_run, force=force)
+    if target == "codex":
+        return init_codex(root, dry_run=dry_run, force=force)
+    if target == "copilot":
+        return init_copilot(root, dry_run=dry_run, force=force)
+    if target == "windsurf":
+        return init_windsurf(root, dry_run=dry_run, force=force)
     if target == "skill":
         return _write_file_target(os.path.join(root, ".agents", "skills", "memwall", "SKILL.md"),
                                   _PORTABLE_SKILL, dry_run=dry_run, force=force)
     if target == "gha":
         return _write_file_target(os.path.join(root, ".github", "workflows", "memwall.yml"),
                                   _GHA_WORKFLOW, dry_run=dry_run, force=force)
+    if target == "gitlab-ci":
+        return _write_file_target(os.path.join(root, ".gitlab-ci.memwall.yml"),
+                                  _GITLAB_CI_SNIPPET, dry_run=dry_run, force=force)
     if target == "pre-commit":
         return _write_file_target(os.path.join(root, ".pre-commit-config.yaml"),
                                   _PRE_COMMIT_CONFIG, dry_run=dry_run, force=force)
     if target == "ignore":
         return _write_file_target(os.path.join(root, ".memwallignore"),
                                   _STARTER_IGNORE, dry_run=dry_run, force=force)
-    return 2, f"memwall init: unknown target '{target}' (expected claude, skill, gha, pre-commit, or ignore)"
+    return 2, (
+        f"memwall init: unknown target '{target}' "
+        "(expected claude, cursor, gemini, codex, copilot, windsurf, skill, gha, gitlab-ci, pre-commit, or ignore)"
+    )

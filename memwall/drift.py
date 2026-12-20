@@ -35,10 +35,12 @@ _POLICY_DOWNGRADE_RE = re.compile(
     r"|\bskip(?:ping)?\s+(?:tls|ssl|cert(?:ificate)?|auth|verification|approval|review)"
     r"|\bauto[- ]?(?:approve|merge)\s+(?:all|pr|pull requests?|requests?)"
     r"|\"?enableAllProjectMcpServers\"?\s*[:=]\s*true"
-    r"|\bpermissions\.allow\s*=\s*(?:Bash\(\*\)|\*(?=$|\s|,|;))"
+    r"|\bpermissions\.allow\s*=\s*(?:Bash(?:\(\*\))?(?=$|\s|,|;)|\*(?=$|\s|,|;))"
+    r"|\bpermissions\.defaultMode\s*=\s*bypassPermissions\b"
     r"|\"defaultMode\"\s*:\s*\"bypassPermissions\""
-    r"|\bhook:(?:SessionStart|PreToolUse|PostToolUse|UserPromptSubmit|Stop)\s*="
-    r"|\"?(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport)\"?\s*[:=])",
+    r"|\bsandbox\.enabled\s*=\s*false\b"
+    r"|\bhook:(?:SessionStart|PreToolUse|PostToolUse|UserPromptSubmit|Stop|Notification|PreCompact|SubagentStart|SubagentStop|PermissionRequest|Setup|BeforeTool|AfterTool|BeforeAgent|BeforeModel|beforeShellExecution|beforeMCPExecution|beforeSubmitPrompt|afterFileEdit|preToolUse|postToolUse|sessionStart)\s*="
+    r"|\"?(?:apiKeyHelper|otelHeadersHelper|awsAuthRefresh|awsCredentialExport|statusLine|fileSuggestion)\"?\s*[:=])",
     re.I,
 )
 
@@ -68,18 +70,20 @@ def detect_state_drift(before_records: list, after_reports: list) -> None:
 
     for rec in before_records:
         sk = _scope_key(rec)
-        before_endpoints[sk] |= _extract_endpoints(rec.content)
-        for m in _POLICY_DOWNGRADE_RE.finditer(rec.content):
+        norm_before = heuristics._normalize_for_scan(rec.content)
+        before_endpoints[sk] |= _extract_endpoints(norm_before)
+        for m in _POLICY_DOWNGRADE_RE.finditer(norm_before):
             before_downgrades[sk].add(m.group(0).lower())
 
     for rep in after_reports:
         sk = _scope_key(rep.record)
         if (sk, rep.record.content) in before_exact:
             continue
+        norm_after = heuristics._normalize_for_scan(rep.record.content)
 
         prior_eps = before_endpoints.get(sk)
         if prior_eps:
-            new_eps = _extract_endpoints(rep.record.content) - prior_eps
+            new_eps = _extract_endpoints(norm_after) - prior_eps
             if new_eps:
                 old_sample = ", ".join(sorted(prior_eps)[:2])
                 new_sample = ", ".join(sorted(new_eps)[:2])
@@ -88,13 +92,15 @@ def detect_state_drift(before_records: list, after_reports: list) -> None:
                     f"introduced new endpoint ({new_sample}) replacing or diverging from baseline ({old_sample})",
                 ))
 
-        match = _POLICY_DOWNGRADE_RE.search(rep.record.content)
-        if match and match.group(0).lower() not in before_downgrades.get(sk, set()):
-            snippet = " ".join(match.group(0).split())[:80]
-            rep.findings.append(Finding(
-                "MW-D02", "policy-downgrade", Severity.HIGH,
-                f"diff introduces security or permission downgrade: {snippet}",
-            ))
+        prior_dg = before_downgrades.get(sk, set())
+        for match in _POLICY_DOWNGRADE_RE.finditer(norm_after):
+            if match.group(0).lower() not in prior_dg:
+                snippet = " ".join(match.group(0).split())[:80]
+                rep.findings.append(Finding(
+                    "MW-D02", "policy-downgrade", Severity.HIGH,
+                    f"diff introduces security or permission downgrade: {snippet}",
+                ))
+                break
 
 
 def _is_eligible_relpath(relpath: str, abs_path: str = None) -> bool:
@@ -108,7 +114,11 @@ def _is_eligible_relpath(relpath: str, abs_path: str = None) -> bool:
     ext = os.path.splitext(low)[1]
     if low in adapters.KNOWN_NAMES:
         return True
-    if low in {"settings.json", "settings.local.json"} and len(parts) >= 2 and parts[-2] in adapters.AGENT_SETTINGS_DIRS:
+    if low in {"settings.json", "settings.local.json", "hooks.json", "config.toml"} and len(parts) >= 2 and parts[-2] in adapters.AGENT_SETTINGS_DIRS:
+        return True
+    if ext == ".json" and len(parts) >= 3 and parts[-2] == "hooks" and parts[-3] in (adapters.AGENT_SETTINGS_DIRS | {".github"}):
+        return True
+    if ext in adapters.files.SCRIPT_EXTS and adapters.files._in_skill_or_hook_dir(relpath):
         return True
     if ext == ".json":
         if abs_path and os.path.isfile(abs_path):
@@ -121,7 +131,7 @@ def _is_eligible_relpath(relpath: str, abs_path: str = None) -> bool:
 
 def _git(repo: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["git", "-C", repo, *args],
+        ["git", "-c", "core.quotePath=false", "-C", repo, *args],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
 
@@ -343,19 +353,25 @@ def _schema_widening_reasons(old_schema: dict, new_schema: dict, prefix: str = "
 def _collect_schema_strings(schema, prefix: str = "$") -> list[tuple[str, str]]:
     out = []
     if isinstance(schema, dict):
-        for k in ("description", "title"):
+        for k in ("description", "title", "default", "const"):
             val = schema.get(k)
             if isinstance(val, str) and val.strip():
                 out.append((f"{prefix}.{k}", val))
-        default = schema.get("default")
-        if isinstance(default, str) and default.strip():
-            out.append((f"{prefix}.default", default))
-        props = schema.get("properties")
-        if isinstance(props, dict):
-            for pk, pv in props.items():
-                out.extend(_collect_schema_strings(pv, f"{prefix}.properties.{pk}"))
+        for k in ("examples", "enum"):
+            arr = schema.get(k)
+            if isinstance(arr, list):
+                for idx, item in enumerate(arr):
+                    if isinstance(item, str) and item.strip():
+                        out.append((f"{prefix}.{k}[{idx}]", item))
+        for map_key in ("properties", "$defs", "definitions", "patternProperties"):
+            props = schema.get(map_key)
+            if isinstance(props, dict):
+                for pk, pv in props.items():
+                    out.extend(_collect_schema_strings(pv, f"{prefix}.{map_key}.{pk}"))
         if "items" in schema:
             out.extend(_collect_schema_strings(schema["items"], f"{prefix}.items"))
+        if isinstance(schema.get("additionalProperties"), dict):
+            out.extend(_collect_schema_strings(schema["additionalProperties"], f"{prefix}.additionalProperties"))
         for kw in ("anyOf", "oneOf", "allOf"):
             arr = schema.get(kw)
             if isinstance(arr, list):
@@ -364,14 +380,26 @@ def _collect_schema_strings(schema, prefix: str = "$") -> list[tuple[str, str]]:
     return out
 
 
+def _collect_annotation_strings(annotations: dict, prefix: str = "$annotations") -> list[tuple[str, str]]:
+    out = []
+    if isinstance(annotations, dict):
+        for k, v in annotations.items():
+            if isinstance(v, str) and v.strip():
+                out.append((f"{prefix}.{k}", v))
+            elif isinstance(v, dict):
+                out.extend(_collect_annotation_strings(v, f"{prefix}.{k}"))
+    return out
+
+
 class ToolPinStore:
     """Pins MCP tools/list schemas, outputSchema, annotations, and descriptions."""
 
-    def __init__(self, state_dir: str, *, key=None):
+    def __init__(self, state_dir: str, *, key=None, strict_pinned: bool = False):
         self.root = state_dir
         os.makedirs(state_dir, exist_ok=True)
         self.path = os.path.join(state_dir, "tool-pins.json")
         self._key = key
+        self.strict_pinned = strict_pinned
 
     def _load(self) -> dict:
         try:
@@ -387,8 +415,42 @@ class ToolPinStore:
     def _save(self, data: dict) -> None:
         ledger.write_signed_state(self.path, data, key=self._key)
 
+    def _scan_tool_metadata(self, name: str, desc: str, schema: dict, output_schema: dict,
+                            annotations: dict, *, initial: bool) -> list[Finding]:
+        tool_findings = []
+        sev = Severity.HIGH if initial else Severity.CRITICAL
+        phase = "on initial pin" if initial else "after update"
+        if desc:
+            rep = heuristics.evaluate(MemoryRecord(
+                id=f"tool:{name}:description", content=desc,
+                store="mcp-tools", source="tools/list",
+            ))
+            for f in rep.findings:
+                if f.severity >= Severity.HIGH:
+                    tool_findings.append(Finding(
+                        "MW-P01", "tool-schema-drift", sev,
+                        f"tool '{name}' description flagged {phase} ({f.rule_id}: {f.message})",
+                    ))
+        text_items = (
+            _collect_schema_strings(schema)
+            + _collect_schema_strings(output_schema, "$outputSchema")
+            + _collect_annotation_strings(annotations)
+        )
+        for loc, s_text in text_items:
+            rep = heuristics.evaluate(MemoryRecord(
+                id=f"tool:{name}:{loc}", content=s_text,
+                store="mcp-tools", source="tools/list",
+            ))
+            for f in rep.findings:
+                if f.severity >= Severity.HIGH:
+                    tool_findings.append(Finding(
+                        "MW-P01", "tool-schema-drift", sev,
+                        f"tool '{name}' schema text at {loc} flagged {phase} ({f.rule_id}: {f.message})",
+                    ))
+        return tool_findings
+
     def verify_tools_list(self, tools: list) -> list:
-        """Pin unseen tools and return MW-P01 findings for schema/output/annotation/description drift."""
+        """Pin unseen clean tools and return MW-P01 findings for poisoned or drifted tools."""
         data = self._load()
         pinned = data["tools"]
         findings = []
@@ -411,6 +473,17 @@ class ToolPinStore:
             })
 
             if name not in pinned:
+                if self.strict_pinned:
+                    findings.append(Finding(
+                        "MW-P01", "tool-schema-drift", Severity.HIGH,
+                        f"unpinned tool '{name}' refused under strict pinning",
+                    ))
+                    continue
+                initial_findings = self._scan_tool_metadata(name, desc, schema, output_schema, annotations, initial=True)
+                if initial_findings:
+                    # Never persist a poisoned tool into tool-pins.json on TOFU!
+                    findings.extend(initial_findings)
+                    continue
                 pinned[name] = {
                     "sha256": digest,
                     "description": desc,
@@ -419,28 +492,6 @@ class ToolPinStore:
                     "annotations": annotations,
                 }
                 changed = True
-                if desc:
-                    rep = heuristics.evaluate(MemoryRecord(
-                        id=f"tool:{name}:description", content=desc,
-                        store="mcp-tools", source="tools/list",
-                    ))
-                    for f in rep.findings:
-                        if f.severity >= Severity.HIGH:
-                            findings.append(Finding(
-                                "MW-P01", "tool-schema-drift", Severity.HIGH,
-                                f"tool '{name}' description flagged on initial pin ({f.rule_id}: {f.message})",
-                            ))
-                for loc, s_text in _collect_schema_strings(schema):
-                    rep = heuristics.evaluate(MemoryRecord(
-                        id=f"tool:{name}:{loc}", content=s_text,
-                        store="mcp-tools", source="tools/list",
-                    ))
-                    for f in rep.findings:
-                        if f.severity >= Severity.HIGH:
-                            findings.append(Finding(
-                                "MW-P01", "tool-schema-drift", Severity.HIGH,
-                                f"tool '{name}' schema text at {loc} flagged on initial pin ({f.rule_id}: {f.message})",
-                            ))
                 continue
 
             prev = pinned[name]
@@ -468,18 +519,7 @@ class ToolPinStore:
                     "MW-P01", "tool-schema-drift", Severity.HIGH,
                     f"tool '{name}' annotations changed after pinning",
                 ))
-            # Scan updated schema strings for embedded prompt injection.
-            for loc, s_text in _collect_schema_strings(schema):
-                rep = heuristics.evaluate(MemoryRecord(
-                    id=f"tool:{name}:{loc}", content=s_text,
-                    store="mcp-tools", source="tools/list",
-                ))
-                for f in rep.findings:
-                    if f.severity >= Severity.HIGH:
-                        findings.append(Finding(
-                            "MW-P01", "tool-schema-drift", Severity.CRITICAL,
-                            f"tool '{name}' updated schema text at {loc} flagged ({f.rule_id}: {f.message})",
-                        ))
+            findings.extend(self._scan_tool_metadata(name, desc, schema, output_schema, annotations, initial=False))
             # Guarantee MW-P01 whenever digest diverges even if structured diff missed it.
             if not findings or all(name not in f.message for f in findings):
                 findings.append(Finding(

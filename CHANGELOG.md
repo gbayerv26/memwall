@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.10.1
+
+- **Cryptographic ledger & signed-state hardening (`memwall/ledger.py`, `memwall/provenance.py`):**
+  - Blocked `alg=sha256` / legacy downgrade bypasses in `read_signed_state()` whenever `MEMWALL_LEDGER_KEY` is configured.
+  - Added anchor `schema`, `stream`, `key_id`, `mac`, and prefix `chain_sha256[a_seq]` verification in `verify_ledger()`, dynamic tail-seek expansion for >64 KiB rows, and `MEMWALL_LEDGER_VERIFY_KEYS` keyring rotation support.
+  - Added backward-compatible pure-stdlib RFC 6962 Merkle inclusion and consistency proofs (`memwall ledger prove|verify-proof`).
+  - Prevented `ProvenanceStore.mark_tainted()` from overwriting corrupt `taint.json` into a clean state and rejected forged unchained rows appended after chained provenance entries.
+- **Tool-pin, hook & shell-guard bypass fixes (`memwall/drift.py`, `memwall/hook.py`, `memwall/provenance.py`):**
+  - Fixed `ToolPinStore` TOFU poison persistence so tools flagged on initial pin are never saved to `tool-pins.json`; expanded schema inspection (`examples`, `const`, string `enum`, `$defs`, `outputSchema`, `annotations`) and added `--pin-tools-strict`.
+  - Closed completing-sink Salami coalition bypasses in `memwall hook`, 6 shell-guard bypasses (`1>>`, `python -c`/`node -e`, `rm -rf .memwall`, `cd .claude && > settings.json`, partial quotes, `dd of=`/`curl -o`, plus clean-session `cp`/`mv` source scanning), partial `Edit`/`MultiEdit` JSON config bypasses, path-traversal/symlink/skill-script `classify_surface()` gaps, and MCP read-verb misclassification (`get_issue_updates`, `read_posts`, `get_settings`).
+  - Added `SubagentStart`/`SubagentStop` monotonic taint inheritance (`fork_session` / `tier_meet`), 2-hop read-taint closure across file reads and gateway `--annotate-reads`, and cross-agent origin policies (`subagent`, `a2a_peer`, `remote_agent`, `shared_memory`).
+- **Heuristics, coalition, judge & gateway hardening (`memwall/heuristics.py`, `memwall/coalition.py`, `memwall/judge.py`, `memwall/gateway.py`):**
+  - Hardened normalization and decoders against `U+061C`/all `Cf` invisible chars, Latin combining marks (`Mn`), per-word percent-encoding, 33+ token base64 starvation, >4 KiB padded HTML entities/`\uXXXX` escapes, and hidden HTML comments in `docs` (`README.md`).
+  - Blocked inline suppression of critical/high-confidence rules (`MW000`, `MW001`, `MW011`, `MW018`, `MW020`) and added `scan --no-inline-ignore`.
+  - Fixed `coalition.plan_repair()` missing inter-node min-cut edges, Unicode Tag anchor extraction, and added $O(N)$ 4x16-bit SimHash LSH banding above 250 records.
+  - Made `judge.py` fail closed on malformed or incomplete verdicts, added overlapping sliding-window chunking past 4,000 chars, and expanded the rubric for MemoryGraft/MemMorph/MemForm/MINJA/Ambient Authority.
+  - Persisted `simhash64` and bounded anchors in `provenance.jsonl` so `--annotate-reads` survives restarts, matches consolidated sentences, mediates `structuredContent`/`resource.text`, flags Pass 1 HIGH reads, and logs `notifications/tools/list_changed`.
+- **Multi-harness adoption, CI exports, SDK & doctor (`memwall/init_cmd.py`, `memwall/export.py`, `memwall/sdk.py`, `memwall/doctor.py`, `memwall/adapters/`):**
+  - Expanded agent adapters and skill/hook script coverage for Cursor, Gemini CLI, Codex CLI (`.codex/config.toml` + `hooks.json`), GitHub Copilot, Windsurf, Antigravity, and OpenClaw; added `memwall init cursor|gemini|codex|copilot|windsurf|gitlab-ci` and `memwall hook --protocol`.
+  - Added `memwall doctor`, `--gha-annotations`, `--gitlab-codequality`, SARIF `partialFingerprints`/`OWASP-ASI06` metadata, SDK `Guard.check_read()`/`filter_retrieved()`/`fork_session()`, and async `_GuardedStore` (`aput`/`aadd`/`asave`/`aupsert`).
+
 ## 0.10.0
 
 - **Zero-dependency tamper-evident ledger (`memwall/ledger.py`, `memwall ledger verify|anchor`):**
